@@ -1,0 +1,97 @@
+import mz_http
+
+# ---------------------------------------------------------------------------
+# build_request (no network is touched - only validation/building)
+# ---------------------------------------------------------------------------
+let r1 = mz_http.build_request({ url: "https://api.example.com/v1" })
+assert_eq(r1.ok, true, "build_request accepts a minimal spec")
+assert_eq(r1.method, "GET", "build_request defaults the method to GET")
+assert_eq(r1.body, "", "build_request defaults the body to an empty string")
+assert_eq(r1.headers.len(), 0, "build_request defaults headers to an empty map")
+
+let r2 = mz_http.build_request({ url: "http://h:8080/p", method: "post", headers: { "X-Token": "abc" }, body: "hi" })
+assert_eq(r2.ok, true, "build_request accepts a full spec")
+assert_eq(r2.method, "POST", "build_request uppercases the method")
+assert_eq(r2.headers["x-token"], "abc", "build_request lowercases header keys")
+assert_eq(r2.headers.len(), 1, "build_request keeps the header count")
+
+let r3 = mz_http.build_request({ url: "https://h/", timeout: 250 })
+assert_eq(r3.timeout, 250, "build_request keeps a positive timeout")
+
+assert_eq(mz_http.build_request({}).ok, false, "build_request rejects a missing url")
+assert_eq(mz_http.build_request({ url: 5 }).ok, false, "build_request rejects a non-string url")
+assert_eq(mz_http.build_request({ url: "not a url" }).ok, false, "build_request rejects an invalid url")
+assert_eq(mz_http.build_request({ url: "http://h/", method: "GET2" }).ok, false, "build_request rejects a method with non-letters")
+assert_eq(mz_http.build_request({ url: "http://h/", method: 7 }).ok, false, "build_request rejects a non-string method")
+assert_eq(mz_http.build_request({ url: "http://h/", headers: "x" }).ok, false, "build_request rejects non-map headers")
+assert_eq(mz_http.build_request({ url: "http://h/", headers: { A: 5 } }).ok, false, "build_request rejects non-string header values")
+assert_eq(mz_http.build_request({ url: "http://h/", body: { a: 1 } }).ok, false, "build_request rejects a non-string body")
+assert_eq(mz_http.build_request({ url: "http://h/", timeout: 0 }).ok, false, "build_request rejects a non-positive timeout")
+
+# ---------------------------------------------------------------------------
+# merge_headers
+# ---------------------------------------------------------------------------
+let m1 = mz_http.merge_headers({ "A": "1", "b": "2" }, { "B": "3", "c": "4" })
+assert_eq(m1.ok, true, "merge_headers merges two maps")
+assert_eq(m1.headers["a"], "1", "merge_headers lowercases base keys")
+assert_eq(m1.headers["b"], "3", "merge_headers lets extra override base")
+assert_eq(m1.headers["c"], "4", "merge_headers keeps extra-only keys")
+assert_eq(m1.headers.len(), 3, "merge_headers counts the merged headers")
+
+assert_eq(mz_http.merge_headers("x", {}).ok, false, "merge_headers rejects a non-map base")
+assert_eq(mz_http.merge_headers({}, 5).ok, false, "merge_headers rejects a non-map extra")
+assert_eq(mz_http.merge_headers({}, { bad: 5 }).ok, false, "merge_headers rejects non-string values")
+
+# ---------------------------------------------------------------------------
+# status classification
+# ---------------------------------------------------------------------------
+assert(mz_http.status_ok(200), "status_ok accepts 200")
+assert(mz_http.status_ok(299), "status_ok accepts the 2xx range")
+assert(not mz_http.status_ok(199), "status_ok rejects 1xx")
+assert(not mz_http.status_ok(300), "status_ok rejects 3xx")
+assert(not mz_http.status_ok("200"), "status_ok rejects non-int input")
+
+assert(mz_http.is_redirect(301), "is_redirect accepts 301")
+assert(mz_http.is_redirect(307), "is_redirect accepts 307")
+assert(not mz_http.is_redirect(200), "is_redirect rejects 2xx")
+assert(not mz_http.is_redirect(400), "is_redirect rejects 4xx")
+
+assert(mz_http.is_client_error(404), "is_client_error accepts 404")
+assert(mz_http.is_client_error(499), "is_client_error accepts the 4xx range")
+assert(not mz_http.is_client_error(399), "is_client_error rejects 3xx")
+assert(not mz_http.is_client_error(500), "is_client_error rejects 5xx")
+
+assert(mz_http.is_server_error(500), "is_server_error accepts 500")
+assert(mz_http.is_server_error(503), "is_server_error accepts 503")
+assert(not mz_http.is_server_error(499), "is_server_error rejects 4xx")
+assert(not mz_http.is_server_error("x"), "is_server_error rejects non-int input")
+
+# ---------------------------------------------------------------------------
+# describe_response (canned response maps - no network)
+# ---------------------------------------------------------------------------
+let d1 = mz_http.describe_response({ ok: true, status: 200, headers: { "content-type": "application/json" }, body: "{\"a\":1}" })
+assert_eq(d1, "HTTP 200 success; headers: 1; body: 7 chars", "describe_response renders a 2xx canned response")
+
+let d2 = mz_http.describe_response({ ok: true, status: 302, headers: {}, body: "" })
+assert_eq(d2, "HTTP 302 redirect; headers: 0; body: 0 chars", "describe_response renders a redirect canned response")
+
+let d3 = mz_http.describe_response({ ok: true, status: 503, headers: { "retry-after": "30" }, body: "nope" })
+assert_eq(d3, "HTTP 503 server error; headers: 1; body: 4 chars", "describe_response renders a server error canned response")
+
+let d4 = mz_http.describe_response({ ok: false, error: "connection refused" })
+assert_eq(d4, "Request failed: connection refused", "describe_response renders a failed response")
+
+assert_eq(mz_http.describe_response({}), "Request failed: unknown error", "describe_response handles a map without ok")
+assert_eq(mz_http.describe_response("x").ok, false, "describe_response rejects a non-map")
+assert_eq(mz_http.describe_response({ ok: true, status: "no" }).ok, false, "describe_response rejects a non-int status")
+assert_eq(mz_http.describe_response({ ok: true, status: 700 }).ok, false, "describe_response rejects an out-of-range status")
+
+# ---------------------------------------------------------------------------
+# get_json / post_json entry validation (fails BEFORE any network call)
+# ---------------------------------------------------------------------------
+assert_eq(mz_http.get_json(123).ok, false, "get_json rejects a non-string url")
+assert_eq(mz_http.get_json("not a url").ok, false, "get_json rejects an invalid url before any request")
+assert_eq(mz_http.post_json("https://example.com/api", "notamap").ok, false, "post_json rejects non-map data before any request")
+assert_eq(mz_http.post_json("bad url", {}).ok, false, "post_json rejects an invalid url before any request")
+
+echo("mz_http: all tests passed")

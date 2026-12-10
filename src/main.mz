@@ -1,0 +1,313 @@
+# mz_http - fail-closed HTTP client helpers for Mozhi.
+#
+# A thin safety layer over the native `http` module: every request is fully
+# validated (including URL validation via mz_url) before any network call is
+# attempted, and every fallible function returns
+# {ok: false, error: "<fn>: <message>"} on invalid input instead of aborting.
+# Helper routines are nested inside the public function that uses them.
+#
+# Functions are declared so that every callee is defined above its caller and
+# in non-decreasing name-length order.
+
+import json
+import http
+import mz_url
+
+# ---------------------------------------------------------------------------
+# get_json(url) -> result {ok, value, status}
+# GETs url and parses the response body as JSON (json.validate runs BEFORE
+# json.parse, so malformed bodies never abort).
+# ---------------------------------------------------------------------------
+pub fn get_json(url) {
+    if typeof(url) != "string" {
+        return { ok: false, error: "get_json: url must be a string, got " + typeof(url) }
+    }
+    let up = mz_url.parse(url)
+    if up.ok != true {
+        return { ok: false, error: "get_json: invalid url: " + up.error }
+    }
+    let resp = http.get(url)
+    if resp.ok != true {
+        let why = resp.error
+        if typeof(why) != "string" {
+            why = "unknown transport error"
+        }
+        return { ok: false, error: "get_json: request failed: " + why }
+    }
+    let status = resp.status
+    if typeof(status) != "int" {
+        return { ok: false, error: "get_json: response has no valid status code" }
+    }
+    if status < 200 or status > 299 {
+        return { ok: false, error: "get_json: HTTP " + string(status) + ": request did not return a 2xx status", status: status }
+    }
+    let body = resp.body
+    if typeof(body) != "string" {
+        return { ok: false, error: "get_json: response body is missing or not text" }
+    }
+    if body == "" {
+        return { ok: false, error: "get_json: response body is empty" }
+    }
+    let v = json.validate(body)
+    if v.valid != true {
+        let why = v.error
+        if typeof(why) != "string" {
+            why = "unknown JSON error"
+        }
+        return { ok: false, error: "get_json: response body is not valid JSON: " + why, status: status }
+    }
+    let parsed = json.parse(body)
+    return { ok: true, value: parsed, status: status }
+}
+
+# ---------------------------------------------------------------------------
+# status_ok(status) -> boolean
+# True for 2xx status codes. Non-int input is simply not a 2xx status.
+# ---------------------------------------------------------------------------
+pub fn status_ok(status) {
+    if typeof(status) != "int" {
+        return false
+    }
+    if status >= 200 and status <= 299 {
+        return true
+    }
+    return false
+}
+
+# ---------------------------------------------------------------------------
+# post_json(url, data_map) -> result {ok, value, status}
+# POSTs data_map as an application/json body and parses the JSON response.
+# ---------------------------------------------------------------------------
+pub fn post_json(url, data) {
+    if typeof(url) != "string" {
+        return { ok: false, error: "post_json: url must be a string, got " + typeof(url) }
+    }
+    if typeof(data) != "map" {
+        return { ok: false, error: "post_json: data must be a map, got " + typeof(data) }
+    }
+    let up = mz_url.parse(url)
+    if up.ok != true {
+        return { ok: false, error: "post_json: invalid url: " + up.error }
+    }
+    let body = json.stringify(data)
+    let resp = http.post(url, body, { "Content-Type": "application/json" })
+    if resp.ok != true {
+        let why = resp.error
+        if typeof(why) != "string" {
+            why = "unknown transport error"
+        }
+        return { ok: false, error: "post_json: request failed: " + why }
+    }
+    let status = resp.status
+    if typeof(status) != "int" {
+        return { ok: false, error: "post_json: response has no valid status code" }
+    }
+    if status < 200 or status > 299 {
+        return { ok: false, error: "post_json: HTTP " + string(status) + ": request did not return a 2xx status", status: status }
+    }
+    let rbody = resp.body
+    if typeof(rbody) != "string" or rbody == "" {
+        return { ok: true, status: status, value: null }
+    }
+    let v = json.validate(rbody)
+    if v.valid != true {
+        let why = v.error
+        if typeof(why) != "string" {
+            why = "unknown JSON error"
+        }
+        return { ok: false, error: "post_json: response body is not valid JSON: " + why, status: status }
+    }
+    let parsed = json.parse(rbody)
+    return { ok: true, status: status, value: parsed }
+}
+
+# ---------------------------------------------------------------------------
+# is_redirect(status) -> boolean
+# True for 3xx redirect status codes.
+# ---------------------------------------------------------------------------
+pub fn is_redirect(status) {
+    if typeof(status) != "int" {
+        return false
+    }
+    if status >= 300 and status <= 399 {
+        return true
+    }
+    return false
+}
+
+# ---------------------------------------------------------------------------
+# merge_headers(base, extra) -> result {ok, headers}
+# Copies base (lowercased keys, string values only) and then overrides with
+# extra. Returns {ok: true, headers: <map>} or {ok: false, error}.
+# ---------------------------------------------------------------------------
+pub fn merge_headers(base, extra) {
+    if typeof(base) != "map" {
+        return { ok: false, error: "merge_headers: base must be a map, got " + typeof(base) }
+    }
+    if typeof(extra) != "map" {
+        return { ok: false, error: "merge_headers: extra must be a map, got " + typeof(extra) }
+    }
+    let out = {}
+    for k in base {
+        if k == "" {
+            return { ok: false, error: "merge_headers: header names must not be empty" }
+        }
+        let v = base[k]
+        if typeof(v) != "string" {
+            return { ok: false, error: "merge_headers: header '" + k + "' in base must have a string value, got " + typeof(v) }
+        }
+        out[k.lower()] = v
+    }
+    for k in extra {
+        if k == "" {
+            return { ok: false, error: "merge_headers: header names must not be empty" }
+        }
+        let v = extra[k]
+        if typeof(v) != "string" {
+            return { ok: false, error: "merge_headers: header '" + k + "' in extra must have a string value, got " + typeof(v) }
+        }
+        out[k.lower()] = v
+    }
+    return { ok: true, headers: out }
+}
+
+# ---------------------------------------------------------------------------
+# build_request(spec_map) -> validated request map
+# Validates {url, method?, headers?, body?, timeout?} and returns a flat
+# request map {ok: true, url, method, headers, body[, timeout]}; header keys
+# are lowercased via merge_headers and the URL is re-validated with mz_url.
+# Returns {ok: false, error} on invalid input. No network is touched here.
+# ---------------------------------------------------------------------------
+pub fn build_request(spec) {
+    if typeof(spec) != "map" {
+        return { ok: false, error: "build_request: expected a request spec map, got " + typeof(spec) }
+    }
+    let url = spec.url
+    if typeof(url) != "string" {
+        return { ok: false, error: "build_request: 'url' must be a string, got " + typeof(url) }
+    }
+    let up = mz_url.parse(url)
+    if up.ok != true {
+        return { ok: false, error: "build_request: invalid url: " + up.error }
+    }
+    let method = spec.method
+    if method == null {
+        method = "GET"
+    }
+    if typeof(method) != "string" {
+        return { ok: false, error: "build_request: 'method' must be a string, got " + typeof(method) }
+    }
+    if method == "" {
+        return { ok: false, error: "build_request: 'method' must not be empty" }
+    }
+    method = method.upper()
+    let mi = 0
+    while mi < method.length() {
+        let mc = ord(method.slice(mi, mi + 1))
+        if mc < 65 or mc > 90 {
+            return { ok: false, error: "build_request: 'method' must contain only ASCII letters (e.g. GET, POST, DELETE)" }
+        }
+        mi += 1
+    }
+    let headers = {}
+    if spec.headers != null {
+        if typeof(spec.headers) != "map" {
+            return { ok: false, error: "build_request: 'headers' must be a map, got " + typeof(spec.headers) }
+        }
+        let mh = merge_headers({}, spec.headers)
+        if mh.ok != true {
+            return { ok: false, error: "build_request: invalid headers: " + mh.error }
+        }
+        headers = mh.headers
+    }
+    let body = spec.body
+    if body == null {
+        body = ""
+    }
+    if typeof(body) != "string" {
+        return { ok: false, error: "build_request: 'body' must be a string or null, got " + typeof(body) }
+    }
+    let req = { ok: true, url: url, method: method, headers: headers, body: body }
+    if spec.timeout != null {
+        if typeof(spec.timeout) != "int" or spec.timeout < 1 {
+            return { ok: false, error: "build_request: 'timeout' must be a positive int (milliseconds)" }
+        }
+        req.timeout = spec.timeout
+    }
+    return req
+}
+
+# ---------------------------------------------------------------------------
+# is_client_error(status) -> boolean
+# True for 4xx client-error status codes.
+# ---------------------------------------------------------------------------
+pub fn is_client_error(status) {
+    if typeof(status) != "int" {
+        return false
+    }
+    if status >= 400 and status <= 499 {
+        return true
+    }
+    return false
+}
+
+# ---------------------------------------------------------------------------
+# is_server_error(status) -> boolean
+# True for 5xx server-error status codes.
+# ---------------------------------------------------------------------------
+pub fn is_server_error(status) {
+    if typeof(status) != "int" {
+        return false
+    }
+    if status >= 500 and status <= 599 {
+        return true
+    }
+    return false
+}
+
+# ---------------------------------------------------------------------------
+# describe_response(resp_map) -> human string (or {ok:false, error})
+# Renders a http-shaped response map ({ok, status?, error?, headers?, body?})
+# as a one-line description. Returns {ok: false, error} for a non-map
+# argument or a success map with an invalid status.
+# ---------------------------------------------------------------------------
+pub fn describe_response(resp) {
+    if typeof(resp) != "map" {
+        return { ok: false, error: "describe_response: expected a response map, got " + typeof(resp) }
+    }
+    if resp.ok != true {
+        let why = resp.error
+        if typeof(why) != "string" {
+            why = "unknown error"
+        }
+        return "Request failed: " + why
+    }
+    let status = resp.status
+    if typeof(status) != "int" {
+        return { ok: false, error: "describe_response: response 'status' must be an int, got " + typeof(status) }
+    }
+    if status < 100 or status > 599 {
+        return { ok: false, error: "describe_response: status " + string(status) + " is not a valid HTTP status code (100-599)" }
+    }
+    let label = "informational"
+    if status_ok(status) {
+        label = "success"
+    } else if is_redirect(status) {
+        label = "redirect"
+    } else if is_client_error(status) {
+        label = "client error"
+    } else if is_server_error(status) {
+        label = "server error"
+    }
+    let hdesc = "none"
+    let h = resp.headers
+    if typeof(h) == "map" {
+        hdesc = string(h.len())
+    }
+    let bdesc = "none"
+    let b = resp.body
+    if typeof(b) == "string" {
+        bdesc = string(b.length()) + " chars"
+    }
+    return "HTTP " + string(status) + " " + label + "; headers: " + hdesc + "; body: " + bdesc
+}

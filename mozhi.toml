@@ -1,0 +1,11 @@
+[package]
+name = "mz_http"
+version = "1.0.0"
+description = "Fail-closed HTTP client helpers for Mozhi"
+authors = ["mozhi-cb"]
+license = "MIT"
+main = "src/main.mz"
+type = "library"
+
+[dependencies]
+mz_url = "../mz_url"

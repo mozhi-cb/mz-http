@@ -1,0 +1,34 @@
+import mz_http
+
+echo("== mz_http demo (no network used) ==")
+let req = mz_http.build_request({
+    url: "https://api.example.com/v2/items?limit=3",
+    method: "get",
+    headers: { "X-Token": "demo-token", "Accept": "application/json" },
+    body: ""
+})
+echo("request ok:      " + string(req.ok))
+echo("method:          " + req.method)
+echo("url:             " + req.url)
+echo("header count:    " + string(req.headers.len()))
+echo("x-token header:  " + req.headers["x-token"])
+echo("")
+
+let merged = mz_http.merge_headers({ "Accept": "application/json", "X-A": "1" }, { "X-A": "2", "X-B": "3" })
+echo("merged headers:  " + string(merged.headers.len()))
+echo("x-a:             " + merged.headers["x-a"])
+echo("x-b:             " + merged.headers["x-b"])
+echo("")
+
+echo("status_ok(204):        " + string(mz_http.status_ok(204)))
+echo("is_redirect(302):      " + string(mz_http.is_redirect(302)))
+echo("is_client_error(404):  " + string(mz_http.is_client_error(404)))
+echo("is_server_error(500):  " + string(mz_http.is_server_error(500)))
+echo("")
+
+let canned = { ok: true, status: 200, headers: { "content-type": "application/json" }, body: "{\"items\":[1,2,3]}" }
+echo("canned response described as:")
+echo("  " + mz_http.describe_response(canned))
+let failed = { ok: false, error: "connect timeout after 3000ms" }
+echo("  " + mz_http.describe_response(failed))
+echo("== demo complete ==")
