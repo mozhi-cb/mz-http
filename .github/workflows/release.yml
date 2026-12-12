@@ -105,6 +105,12 @@ jobs:
       - name: Run the native test suite (core + ABI adapter)
         run: make test
 
+      - name: Run the suite under ASan/UBSan
+        run: make sanitize
+
+      - name: Test the container writer and verifier
+        run: cd tools/mzxpkg && go test ./... && go vet ./...
+
       - name: Cross-check the module exports against the manifest
         run: |
           set -euo pipefail
