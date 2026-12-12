@@ -1,0 +1,20 @@
+{
+  "name": "mz-http",
+  "version": "1.1.0",
+  "module": "mz_http",
+  "exports": [
+    { "name": "build_request", "arity": 1 },
+    { "name": "describe_response", "arity": 1 },
+    { "name": "get_json", "arity": 1 },
+    { "name": "is_client_error", "arity": 1 },
+    { "name": "is_redirect", "arity": 1 },
+    { "name": "is_server_error", "arity": 1 },
+    { "name": "json_query", "arity": 1 },
+    { "name": "json_stringify", "arity": 1 },
+    { "name": "merge_headers", "arity": 2 },
+    { "name": "post_json", "arity": 2 },
+    { "name": "request", "arity": 1 },
+    { "name": "status_ok", "arity": 1 },
+    { "name": "version", "arity": 0 }
+  ]
+}
