@@ -1,0 +1,271 @@
+# mz_http binary release — builds one verified MZXL/1 container per platform,
+# tests it, and publishes the GitHub Release.
+#
+# Triggers:
+#   - push a tag vX.Y.Z whose version matches [package] version in mozhi.toml
+#   - workflow_dispatch (build + test only; no release)
+#
+# Assets per release:
+#   mz-http-linux-x86_64.mzx   mz-http-linux-aarch64.mzx
+#   *.sha256 sidecars          release-manifest.json
+#
+# Everything the pipeline needs is in this repository: the Mozhi ABI header is
+# vendored in sdk/include, the container writer/verifier is tools/mzxpkg (Go,
+# standard library only), and the tests drive the module through its ABI with
+# no Mozhi runtime at all. Publishing happens only if every leg passes.
+name: mz_http binary release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go (for tools/mzxpkg)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.21"
+          cache-dependency-path: tools/mzxpkg/go.mod
+
+      - name: Resolve the platform triple and artifact name
+        id: plat
+        run: |
+          set -euo pipefail
+          TRIPLE="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/^amd64$/x86_64/')"
+          ART="$(python3 - "${TRIPLE}" <<'PY'
+          import re, sys
+          text = open("mozhi.toml", encoding="utf-8").read()
+          m = re.search(r"(?ms)^\[release\.platforms\]\s*$(.*?)(?=^\[|\Z)", text)
+          entries = dict(re.findall(r'^\s*([\w.+-]+)\s*=\s*"([^"]+)"', m.group(1) if m else "", re.M))
+          print(entries.get(sys.argv[1], ""))
+          PY
+          )"
+          if [ -z "$ART" ]; then
+            echo "::error::no [release.platforms] entry for $TRIPLE"; exit 1
+          fi
+          echo "platform $TRIPLE -> $ART"
+          echo "triple=$TRIPLE" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ART" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ART" >> "$GITHUB_ENV"
+
+      - name: Validate the manifest against the tag
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          text = open("mozhi.toml", encoding="utf-8").read()
+
+          def value(section, key):
+              m = re.search(rf"(?ms)^\[{re.escape(section)}\]\s*$(.*?)(?=^\[|\Z)", text)
+              body = m.group(1) if m else ""
+              k = re.search(rf'^{key}\s*=\s*(?:"([^"]*)"|([^\s#]+))', body, re.M)
+              return (k.group(1) or k.group(2)) if k else ""
+
+          name, version = value("package", "name"), value("package", "version")
+          assert re.fullmatch(r"[a-z0-9_-]{1,64}", name), f"bad package name {name!r}"
+          assert re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version), f"bad version {version!r}"
+          assert value("release", "enabled").lower() == "true", "[release] enabled must be true"
+          assert value("release", "format") == "mzx", '[release] format must be "mzx"'
+          assert value("release", "install") == "binary-only", '[release] install must be "binary-only"'
+          assert value("release", "exclude_source").lower() == "true", "[release] exclude_source must be true"
+          assert re.fullmatch(r"[A-Za-z0-9_]+", value("mzx", "module")), "bad [mzx] module"
+          assert value("mzx", "abi") == "1", "[mzx] abi must be 1 for this module"
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/"):
+              tag = ref[len("refs/tags/"):]
+              assert re.fullmatch(r"v\d+\.\d+\.\d+", tag), f"tag {tag!r} must look like v1.0.0"
+              assert tag[1:] == version, f"tag {tag} does not match manifest version {version}"
+          print(f"manifest ok: {name} {version}")
+          PY
+
+      - name: Build the module shared library
+        run: make
+
+      - name: Run the native test suite (core + ABI adapter)
+        run: make test
+
+      - name: Run the suite under ASan/UBSan
+        run: make sanitize
+
+      - name: Test the container writer and verifier
+        run: cd tools/mzxpkg && go test ./... && go vet ./...
+
+      - name: Cross-check the module exports against the manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re, subprocess
+          text = open("mozhi.toml", encoding="utf-8").read()
+          m = re.search(r"(?ms)^\[mzx\.exports\]\s*$(.*?)(?=^\[|\Z)", text)
+          declared = dict(re.findall(r"^([A-Za-z0-9_]+)\s*=\s*(-?\d+)", m.group(1), re.M))
+          meta = open("module/metadata.json", encoding="utf-8").read()
+          entries = dict(re.findall(r'"name":\s*"([^"]+)",\s*"arity":\s*(-?\d+)', meta))
+          assert declared == entries, f"manifest exports {declared} != metadata {entries}"
+          symbols = subprocess.run(["nm", "-D", "--defined-only", "build/mz-http.so"],
+                                   capture_output=True, text=True, check=True).stdout
+          for required in ("mz_module_init", "mz_value_free"):
+              assert re.search(rf" T {required}$", symbols, re.M), f"missing {required}"
+          print(f"exports ok: {len(declared)} functions")
+          PY
+
+      - name: Package the platform's MZXL container
+        run: make package
+
+      - name: Verify the container without executing it
+        run: make verify
+
+      - name: Test the packaged container
+        run: bash tests/package_test.sh "build/${{ env.artifact }}"
+
+      - name: Generate the SHA-256 sidecar
+        run: |
+          set -euo pipefail
+          cd build
+          sha256sum "$artifact" > "$artifact.sha256"
+          cat "$artifact.sha256"
+
+      - name: Write the release-manifest fragment
+        run: |
+          set -euo pipefail
+          python3 - "${{ steps.plat.outputs.triple }}" <<'PY'
+          import hashlib, json, os, re, sys
+          triple = sys.argv[1]
+          artifact = os.environ["artifact"]
+          path = os.path.join("build", artifact)
+          text = open("mozhi.toml", encoding="utf-8").read()
+          version = re.search(r'(?ms)^\[package\]\s*$(.*?)(?=^\[|\Z)', text)
+          version = re.search(r'^version\s*=\s*"([^"]+)"', version.group(1), re.M).group(1)
+          digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+          doc = {
+              "name": "mz-http",
+              "version": version,
+              "abi": 1,
+              "format": "MZXL/1",
+              "platform": triple,
+              "artifact": artifact,
+              "artifact_sha256": digest,
+          }
+          out = os.path.join("build", f"release-manifest.{triple}.json")
+          with open(out, "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          print(out)
+          PY
+
+      - name: Upload the per-platform bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mzx-release-${{ steps.plat.outputs.triple }}
+          path: |
+            build/${{ env.artifact }}
+            build/${{ env.artifact }}.sha256
+            build/release-manifest.${{ steps.plat.outputs.triple }}.json
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: success() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Download every platform bundle
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mzx-release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Merge the release manifest (rejects colliding artifact names)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, sys
+          platforms, seen = {}, {}
+          base = {}
+          for frag_path in sorted(glob.glob("dist/release-manifest.*.json")):
+              frag = json.load(open(frag_path, encoding="utf-8"))
+              platform, artifact = frag.get("platform", ""), frag.get("artifact", "")
+              if not platform or not artifact:
+                  sys.exit(f"::error::{frag_path} lacks platform/artifact")
+              if platform in platforms:
+                  sys.exit(f"::error::platform {platform} declared twice")
+              if artifact in seen and seen[artifact] != platform:
+                  sys.exit(f"::error::artifact {artifact} used by {seen[artifact]} and {platform}")
+              seen[artifact] = platform
+              base = {k: v for k, v in frag.items() if k in ("name", "version", "abi", "format")}
+              platforms[platform] = frag
+          if not platforms:
+              sys.exit("::error::no platform fragments were downloaded")
+          doc = dict(base)
+          doc["platforms"] = platforms
+          with open("dist/release-manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          print("merged:", ", ".join(sorted(platforms)))
+          PY
+
+      - name: Add the default artifact for single-artifact installers
+        run: |
+          set -euo pipefail
+          # mozhi.toml declares [release] artifact = "mz-http.mzx" as the
+          # fallback for `mz` versions that predate [release.platforms].
+          # Publish the x86-64 container under that name too, with its own
+          # sidecar, so the declared default always resolves.
+          DEFAULT="$(python3 - <<'PY'
+          import re
+          text = open("mozhi.toml", encoding="utf-8").read()
+          body = re.search(r"(?ms)^\[release\]\s*$(.*?)(?=^\[|\Z)", text).group(1)
+          print(re.search(r'^artifact\s*=\s*"([^"]+)"', body, re.M).group(1))
+          PY
+          )"
+          SOURCE="$(find dist -type f -name '*-linux-x86_64.mzx' | head -1)"
+          if [ -z "$SOURCE" ]; then
+            echo "::error::no linux-x86_64 container to use as the default"; exit 1
+          fi
+          cp "$SOURCE" "dist/$DEFAULT"
+          (cd dist && sha256sum "$DEFAULT" > "$DEFAULT.sha256")
+          ls -l "dist/$DEFAULT" "dist/$DEFAULT.sha256"
+
+      - name: Publish the release with the containers and metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          find dist -type f -printf '%P %s bytes\n' | sort
+          ASSETS="$(find dist -type f \( -name '*.mzx' -o -name '*.mzx.sha256' -o -name 'release-manifest.json' \) | sort)"
+          if [ -z "$ASSETS" ]; then
+            echo "::error::no release assets were produced"; exit 1
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "mz_http $TAG" \
+              --notes-file .github/release-notes.md --verify-tag
+          # shellcheck disable=SC2086
+          gh release upload "$TAG" $ASSETS --clobber

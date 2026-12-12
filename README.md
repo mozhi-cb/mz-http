@@ -1,10 +1,11 @@
 # mz_http
 
-Fail-closed HTTP client helpers for Mozhi, built on top of the native `http`
-module with URL validation delegated to `mz_url`. It builds fully validated
-request maps, performs JSON GET/POST requests (always running
-`json.validate` before `json.parse` so malformed bodies never abort),
-merges header maps case-insensitively and classifies HTTP status codes.
+Fail-closed HTTP client helpers for Mozhi, delivered as a prebuilt **MZX binary
+module**. The network transport is libcurl; URLs are validated with `mz_url`
+before any request is attempted. It builds fully validated request maps,
+performs JSON GET/POST requests (always running `json.validate` before
+`json.parse` so malformed bodies never abort), merges header maps
+case-insensitively and classifies HTTP status codes.
 
 Every function validates its arguments first and returns
 `{ok: false, error: "<fn>: <message>"}` on invalid input instead of ever
@@ -13,7 +14,61 @@ triggering a native abort. The status predicates return plain booleans.
 ## Install
 
 ```
-mz i github:mozhi-cb/mz-http@v1.0.0
+mz i github:mozhi-cb/mz-http@v1.1.0
+```
+
+This is a **binary-only** package: `mz` downloads the `.mzx` container that
+matches the running platform, verifies its checksums and installs it. No C
+compiler, no Go toolchain and no source checkout is involved, and no code is
+compiled on your machine.
+
+Supported platforms are declared in `mozhi.toml` (`[release.platforms]`):
+
+| Platform | Asset |
+| --- | --- |
+| `linux-x86_64` | `mz-http-linux-x86_64.mzx` |
+| `linux-aarch64` | `mz-http-linux-aarch64.mzx` |
+
+Each release also publishes a `.sha256` sidecar next to every container and a
+merged `release-manifest.json` listing every platform with its artifact hash.
+
+### What is in the container
+
+A `.mzx` file is an MZXL/1 container: a fixed 160-byte little-endian header, the
+module's JSON manifest, then the compiled shared object with no padding. The
+header records the container size, the manifest and payload offsets and lengths,
+and two SHA-256 digests — one for the payload, one for the container itself.
+Both are checked before the module is loaded, so a truncated or edited
+container is rejected rather than executed.
+
+## Building from source
+
+Day-to-day development is unchanged and still works with a C toolchain only:
+
+```
+make            # build/mz-http.so
+make test       # native test suite (core + ABI adapter), no Mozhi runtime needed
+make sanitize   # the same suite under ASan/UBSan
+make package    # wrap the library into build/mz-http-<triple>.mzx
+make verify     # verify + inspect the container without executing it
+```
+
+`make package` uses `tools/mzxpkg`, a small Go program (standard library only)
+that writes and verifies MZXL/1 containers, so packaging needs Go 1.21+. Tests
+never require Go and never touch the network. CI runs the suite, packages a
+container and binds its payload through the Mozhi ABI on every push; tagging
+`vX.Y.Z` publishes the release.
+
+### Format reference
+
+`tools/mzxpkg` is the authoritative writer for this repository. Its layout is
+pinned by `TestReferenceContainerLayout`, which rebuilds a container published
+by the Mozhi toolchain from its payload and manifest and requires the result to
+be byte-identical:
+
+```sh
+MZX_REFERENCE_CONTAINER=/path/to/published.mzx \
+  (cd tools/mzxpkg && go test -run TestReferenceContainerLayout -v .)
 ```
 
 ## Quick start
@@ -109,6 +164,46 @@ network is touched.
 mz_http.build_request({ url: "https://api.example.com/v1" }).method    # "GET"
 ```
 
+### request(spec_map) -> result
+
+The general form of `get_json`/`post_json`: builds the request with
+`build_request`, sends it, and returns `{ok: true, status, value}` when the
+body parses as JSON, `{ok: true, status, value: null}` for an empty 2xx body,
+and `{ok: false, error}` otherwise. `spec.body`, when present, is sent with
+`Content-Type: application/json`.
+
+```mozhi
+mz_http.request({ url: "https://api.example.com/v1/items", method: "get" })
+```
+
+### json_query(text) -> result
+
+Parses a JSON string with the module's own strict parser and returns
+`{ok: true, value}`. Non-string input, trailing garbage and over-deep documents
+(>200 levels) return `{ok: false, error}` instead of aborting.
+
+```mozhi
+mz_http.json_query("[1, 2, 3]").value    # [1, 2, 3]
+```
+
+### json_stringify(value) -> string | result
+
+Serializes any Mozhi value to compact JSON. Returns the string directly, or
+`{ok: false, error}` when the value cannot be represented: an unsupported type,
+a NaN or infinite float, or nesting deeper than 200 levels.
+
+```mozhi
+mz_http.json_stringify({ name: "bolt" })    # {"name":"bolt"}
+```
+
+### version() -> string
+
+Returns the module's identity, version and ABI:
+
+```mozhi
+mz_http.version()    # "mz-http 1.1.0 (MZX binary module, ABI 1; libcurl transport)"
+```
+
 ### is_client_error(status) -> boolean
 
 `true` for 4xx (400-499) client-error status codes.
@@ -147,12 +242,17 @@ mz_http.describe_response({ ok: true, status: 200, headers: {}, body: "{}" })
 ## Testing
 
 ```
-mz test
+make test
 ```
 
 Tests never touch the network: they exercise request building and validation,
 header merging, status classification and the description of canned response
-maps, plus the pre-network validation failures of `get_json`/`post_json`.
+maps, plus the pre-network validation failures of `get_json`/`post_json`. The
+packaged container is covered separately by
+`bash tests/package_test.sh build/mz-http-<triple>.mzx`, which verifies the
+container, checks its identity and exports against `mozhi.toml`, extracts the
+payload and binds it through `mz_module_init`/`mz_value_free`, and proves a
+binary-only install contains no source files.
 
 ## License
 

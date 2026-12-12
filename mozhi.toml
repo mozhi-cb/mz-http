@@ -1,11 +1,43 @@
 [package]
-name = "mz_http"
-version = "1.0.0"
-description = "Fail-closed HTTP client helpers for Mozhi"
+name = "mz-http"
+version = "1.1.0"
+description = "Fail-closed HTTP client helpers for Mozhi, delivered as an MZX binary module"
 authors = ["mozhi-cb"]
 license = "MIT"
-main = "src/main.mz"
 type = "library"
+# The module is installed, not compiled from source: `mz i github:mozhi-cb/mz-http`
+# resolves the release for the running platform and installs the verified
+# container plus this manifest and metadata.json. There is deliberately no
+# `main`/`entry` and no `[build]` section: this repository never compiles on the
+# user's machine and never falls back to source.
+[release]
+enabled = true
+format = "mzx"
+artifact = "mz-http.mzx"        # default asset (single-artifact installers)
+install = "binary-only"
+exclude_source = true
 
-[dependencies]
-mz_url = "../mz_url"
+# Per-platform artifacts (3.15.1+): `mz install` picks the entry for the
+# running machine. Each CI leg writes its own container.
+[release.platforms]
+linux-x86_64 = "mz-http-linux-x86_64.mzx"
+linux-aarch64 = "mz-http-linux-aarch64.mzx"
+
+[mzx]
+module = "mz_http"              # import-facing name (no hyphens)
+abi = "1"                       # MZX ABI v1: mz_module_init + mz_value_free
+
+[mzx.exports]
+build_request = 1
+describe_response = 1
+get_json = 1
+is_client_error = 1
+is_redirect = 1
+is_server_error = 1
+json_query = 1
+json_stringify = 1
+merge_headers = 2
+post_json = 2
+request = 1
+status_ok = 1
+version = 0
