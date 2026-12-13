@@ -152,6 +152,40 @@ void mz_http_headers_free(mz_http_header_out *headers, size_t count);
  * also described in res, with res->kind saying which class failed. */
 int mz_http_perform(const mz_http_request *req, mz_http_result *res);
 
+/* ------------------------------------------------------------------ */
+/* Asynchronous transfers (driven by the futures engine)                */
+/* ------------------------------------------------------------------ */
+
+/* Opaque async transfer: one request queued on a libcurl multi handle.
+ * Ownership is explicit: mz_http_xfer_new builds it, the engine adds it to
+ * a multi handle, and mz_http_xfer_free releases it once libcurl has
+ * reported the transfer done. */
+typedef struct mz_http_xfer mz_http_xfer;
+
+/* Builds a transfer for `req`. The request struct must stay valid for the
+ * lifetime of the transfer (the engine copies it). Returns NULL on a
+ * rejected URL, an unsupported option or allocation failure with a cause in
+ * `err`. */
+mz_http_xfer *mz_http_xfer_new(const mz_http_request *req, char *err,
+                               size_t errcap);
+
+/* The libcurl easy handle to add to a multi handle. */
+void *mz_http_xfer_easy(mz_http_xfer *x);
+
+/* Turns a finished transfer into a result. curl_rc is the CURLcode libcurl
+ * reported for it. Returns 0 and fills `out` (release with
+ * mz_http_result_free), or -1 on a transport failure also described in
+ * `out`. `x` is not freed here. */
+int mz_http_xfer_finish(mz_http_xfer *x, int curl_rc, mz_http_result *out);
+
+/* Releases a transfer. Removing the easy handle from its multi handle is
+ * the caller's job (libcurl requires it before cleanup). */
+void mz_http_xfer_free(mz_http_xfer *x);
+
+/* Runs a transfer to completion on a private multi handle (blocking; used by
+ * the download path so a large body cannot stall the shared event loop). */
+int mz_http_xfer_perform_blocking(mz_http_xfer *x, mz_http_result *out);
+
 /* Stable machine-readable name for a failure class ("dns", "timeout", ...). */
 const char *mz_http_kind_str(mz_http_kind kind);
 

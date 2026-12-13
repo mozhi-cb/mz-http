@@ -25,6 +25,8 @@
 /* ---- the libcurl ABI surface we bind to (stable since 7.x) -------------- */
 
 typedef void CURL;
+/* curl_off_t: 64-bit on all supported ABIs (curl/packages use int64). */
+typedef long long curl_off_t;
 typedef int CURLcode;
 typedef int CURLoption;
 typedef int CURLINFO;
@@ -48,6 +50,7 @@ typedef size_t (*curl_write_cb)(char *ptr, size_t size, size_t nmemb,
 #define MZ_CURLOPT_HTTPHEADER 10023
 #define MZ_CURLOPT_FOLLOWLOCATION 52
 #define MZ_CURLOPT_POSTFIELDSIZE 60
+#define MZ_CURLOPT_POSTFIELDSIZE_LARGE 30120
 #define MZ_CURLOPT_NOSIGNAL 99
 #define MZ_CURLOPT_ACCEPT_ENCODING 10102
 #define MZ_CURLOPT_TIMEOUT_MS 155
@@ -382,6 +385,275 @@ static const char *kind_name(mz_http_kind kind) {
 
 const char *mz_http_kind_str(mz_http_kind kind) { return kind_name(kind); }
 
+/* ---- async transfers ----------------------------------------------------
+ *
+ * A transfer owns one easy handle plus the sinks its callbacks write into.
+ * mz_http_apply_options is shared by the synchronous path and the async
+ * path so both honour exactly the same policy (TLS, redirects, auth,
+ * method selection); only the driving loop differs.
+ */
+
+struct mz_http_xfer {
+    CURL *easy;
+    struct curl_slist *headers;
+    body_sink sink;
+    header_sink hdrs;
+    char curl_errbuf[256];
+    const mz_http_request *req;   /* borrowed; the engine keeps it alive */
+    int headers_wanted;
+};
+
+/* Applies every option for `req` to `easy`. Returns NULL on success or a
+ * static cause string. `ebuf` receives the libcurl error buffer pointer. */
+static const char *apply_options(CURL *easy, const mz_http_request *req,
+                                 body_sink *sink, header_sink *hdrs,
+                                 void *wr_ctx, void *hdr_ctx,
+                                 struct curl_slist **out_headers,
+                                 char *curl_errbuf) {
+    int has_body = req->body_len > 0;
+    int is_get = strcmp(req->method, "GET") == 0;
+    long timeout_ms = req->timeout_ms;
+
+#define TRY(opt, val)                                                         \
+    do {                                                                      \
+        if (mz_curl->easy_setopt(easy, (CURLoption)(opt), (val)) != 0)        \
+            return "libcurl rejected a transfer option";                      \
+    } while (0)
+
+    TRY(MZ_CURLOPT_URL, req->url);
+    TRY(MZ_CURLOPT_USERAGENT,
+        (req->user_agent && req->user_agent[0]) ? req->user_agent
+                                                : "mz_http/2.0.0 (MZX module)");
+    TRY(MZ_CURLOPT_NOSIGNAL, 1L);
+    TRY(MZ_CURLOPT_ACCEPT_ENCODING, "");
+    TRY(MZ_CURLOPT_ERRORBUFFER, curl_errbuf);
+    TRY(MZ_CURLOPT_WRITEFUNCTION, write_cb);
+    TRY(MZ_CURLOPT_WRITEDATA, wr_ctx);
+
+    if (req->verify_tls) {
+        TRY(MZ_CURLOPT_SSL_VERIFYPEER, 1L);
+        TRY(MZ_CURLOPT_SSL_VERIFYHOST, 2L);
+    } else {
+        TRY(MZ_CURLOPT_SSL_VERIFYPEER, 0L);
+        TRY(MZ_CURLOPT_SSL_VERIFYHOST, 0L);
+    }
+
+    if (req->follow_redirects) {
+        TRY(MZ_CURLOPT_FOLLOWLOCATION, 1L);
+        TRY(MZ_CURLOPT_MAXREDIRS,
+            req->max_redirects > 0 ? req->max_redirects : MZ_HTTP_MAX_REDIRECTS);
+        TRY(MZ_CURLOPT_POSTREDIR, MZ_CURL_REDIR_POST_ALL);
+    } else {
+        TRY(MZ_CURLOPT_FOLLOWLOCATION, 0L);
+    }
+
+    if (timeout_ms > 0)
+        TRY(MZ_CURLOPT_TIMEOUT_MS, timeout_ms);
+    if (req->connect_timeout_ms > 0)
+        TRY(MZ_CURLOPT_CONNECTTIMEOUT_MS, req->connect_timeout_ms);
+    else if (timeout_ms <= 0)
+        TRY(MZ_CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+
+    if (hdrs) {
+        hdrs->enabled = 1;
+        TRY(MZ_CURLOPT_HEADERFUNCTION, header_cb);
+        TRY(MZ_CURLOPT_HEADERDATA, hdr_ctx);
+    }
+
+    /* caller headers, then our Content-Type unless the caller set one */
+    {
+        int caller_ct = 0;
+        for (size_t i = 0; i < req->header_count; i++) {
+            const char *k = req->headers[i].key;
+            const char *v = req->headers[i].value;
+            size_t need;
+            char *line;
+            struct curl_slist *next;
+            if (!k || !v)
+                continue;
+            if (mz_http_eq_ci(k, "content-type"))
+                caller_ct = 1;
+            need = strlen(k) + strlen(v) + 3;
+            line = (char *)malloc(need);
+            if (!line)
+                return "out of memory";
+            snprintf(line, need, "%s: %s", k, v);
+            next = mz_curl->slist_append(*out_headers, line);
+            free(line);
+            if (!next)
+                return "out of memory";
+            *out_headers = next;
+        }
+        if (!caller_ct && has_body && req->content_type && req->content_type[0]) {
+            size_t need = strlen(req->content_type) + 32;
+            char *line = (char *)malloc(need);
+            struct curl_slist *next;
+            if (!line)
+                return "out of memory";
+            snprintf(line, need, "Content-Type: %s", req->content_type);
+            next = mz_curl->slist_append(*out_headers, line);
+            free(line);
+            if (!next)
+                return "out of memory";
+            *out_headers = next;
+        }
+        if (*out_headers)
+            TRY(MZ_CURLOPT_HTTPHEADER, *out_headers);
+    }
+
+    if (req->username && req->username[0]) {
+        TRY(MZ_CURLOPT_HTTPAUTH, MZ_CURLAUTH_BASIC);
+        TRY(MZ_CURLOPT_USERNAME, req->username);
+        TRY(MZ_CURLOPT_PASSWORD, req->password ? req->password : "");
+    }
+
+    if (has_body) {
+        TRY(MZ_CURLOPT_POST, 1L);
+        TRY(MZ_CURLOPT_POSTFIELDS, req->body);
+        TRY(MZ_CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)req->body_len);
+        if (strcmp(req->method, "POST") != 0)
+            TRY(MZ_CURLOPT_CUSTOMREQUEST, req->method);
+    } else if (is_get) {
+        TRY(MZ_CURLOPT_HTTPGET, 1L);
+    } else if (strcmp(req->method, "POST") == 0) {
+        TRY(MZ_CURLOPT_POST, 1L);
+    } else if (strcmp(req->method, "HEAD") == 0) {
+        TRY(MZ_CURLOPT_NOBODY, 1L);
+    } else {
+        TRY(MZ_CURLOPT_CUSTOMREQUEST, req->method);
+    }
+#undef TRY
+    (void)sink;
+    return NULL;
+}
+
+mz_http_xfer *mz_http_xfer_new(const mz_http_request *req, char *err,
+                               size_t errcap) {
+    mz_http_result probe;
+    struct mz_http_xfer *x;
+    const char *cause;
+
+    if (!req) {
+        mz_http_seterr(err, errcap, "request is missing");
+        return NULL;
+    }
+    if (mz_http_url_valid(req->url, err, errcap) != 0)
+        return NULL;
+    if (!req->method || !req->method[0]) {
+        mz_http_seterr(err, errcap, "'method' is missing");
+        return NULL;
+    }
+    memset(&probe, 0, sizeof probe);
+    if (load_curl(&probe) != 0) {
+        mz_http_seterr(err, errcap, "%s", probe.error);
+        return NULL;
+    }
+    x = (struct mz_http_xfer *)calloc(1, sizeof *x);
+    if (!x) {
+        mz_http_seterr(err, errcap, "out of memory");
+        return NULL;
+    }
+    x->easy = mz_curl->easy_init();
+    if (!x->easy) {
+        free(x);
+        mz_http_seterr(err, errcap, "libcurl could not create a request handle");
+        return NULL;
+    }
+    x->req = req;
+    cause = apply_options(x->easy, req, &x->sink, &x->hdrs, &x->sink, &x->hdrs,
+                          &x->headers, x->curl_errbuf);
+    if (cause) {
+        mz_http_seterr(err, errcap, "%s", cause);
+        mz_http_xfer_free(x);
+        return NULL;
+    }
+    return x;
+}
+
+void *mz_http_xfer_easy(mz_http_xfer *x) { return x ? (void *)x->easy : NULL; }
+
+int mz_http_xfer_finish(mz_http_xfer *x, int curl_rc, mz_http_result *out) {
+    long status = 0;
+
+    if (!x || !out)
+        return -1;
+    memset(out, 0, sizeof *out);
+    if (x->sink.oom || x->hdrs.oom) {
+        out->code = MZ_HTTP_ERR_MEMORY;
+        out->kind = MZ_HTTP_KIND_MEMORY;
+        mz_http_seterr(out->error, sizeof out->error, "out of memory");
+        return -1;
+    }
+    if (x->sink.overflow) {
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = MZ_HTTP_KIND_LIMIT;
+        mz_http_seterr(out->error, sizeof out->error,
+                       "response body exceeds the %u MiB limit",
+                       (unsigned)(MZ_HTTP_MAX_BODY / (1024u * 1024u)));
+        return -1;
+    }
+    if (curl_rc != 0) {
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = classify_curl(curl_rc);
+        describe_curl_error(curl_rc, x->curl_errbuf, out);
+        return -1;
+    }
+    if (mz_curl->easy_getinfo(x->easy, (CURLINFO)MZ_CURLINFO_RESPONSE_CODE,
+                              &status) != 0 || status < 100 || status > 599) {
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = MZ_HTTP_KIND_TRANSPORT;
+        mz_http_seterr(out->error, sizeof out->error,
+                       "transport finished without an HTTP status code");
+        return -1;
+    }
+    if (!x->sink.data) {
+        x->sink.data = (char *)calloc(1, 1);
+        if (!x->sink.data) {
+            out->code = MZ_HTTP_ERR_MEMORY;
+            out->kind = MZ_HTTP_KIND_MEMORY;
+            mz_http_seterr(out->error, sizeof out->error, "out of memory");
+            return -1;
+        }
+    }
+    out->code = MZ_HTTP_OK;
+    out->kind = MZ_HTTP_KIND_OK;
+    out->status = status;
+    out->body = x->sink.data;
+    out->body_len = x->sink.len;
+    x->sink.data = NULL;
+    x->sink.len = 0;
+    x->sink.cap = 0;
+    out->headers = x->hdrs.items;
+    out->header_count = x->hdrs.count;
+    x->hdrs.items = NULL;
+    x->hdrs.count = 0;
+    x->hdrs.cap = 0;
+    /* Mirror the Content-Type header into its own field; the allocation is
+     * owned by the result and released by mz_http_result_free. */
+    for (size_t i = 0; i < out->header_count; i++) {
+        if (strcmp(out->headers[i].key, "content-type") == 0) {
+            size_t n = strlen(out->headers[i].value) + 1;
+            out->content_type = (char *)malloc(n);
+            if (out->content_type)
+                memcpy(out->content_type, out->headers[i].value, n);
+            break;
+        }
+    }
+    return 0;
+}
+
+void mz_http_xfer_free(mz_http_xfer *x) {
+    if (!x)
+        return;
+    if (x->easy && mz_curl)
+        mz_curl->easy_cleanup(x->easy);
+    if (x->headers && mz_curl)
+        mz_curl->slist_free_all(x->headers);
+    free(x->sink.data);
+    header_sink_free(&x->hdrs);
+    free(x);
+}
+
 int mz_http_perform(const mz_http_request *req, mz_http_result *res) {
     transfer_ctx ctx = {0};
     body_sink sink = {0};
@@ -390,9 +662,6 @@ int mz_http_perform(const mz_http_request *req, mz_http_result *res) {
     char errbuf[256];
     int rc;
     long status = 0;
-    int has_body;
-    int is_get;
-    int verify_tls;
     long timeout_ms;
 
     if (!res)
@@ -438,11 +707,9 @@ int mz_http_perform(const mz_http_request *req, mz_http_result *res) {
         return -1;
     }
 
-    has_body = req->body_len > 0;
-    is_get = strcmp(req->method, "GET") == 0;
     /* Verification is on unless the caller explicitly passed verify_tls = 0.
-     * A zero-initialised request therefore gets the secure default. */
-    verify_tls = req->verify_tls;
+     * A zero-initialised request therefore gets the secure default; the
+     * policy itself lives in apply_options, shared with the async path. */
     timeout_ms = req->timeout_ms;
 
     ctx.easy = mz_curl->easy_init();
@@ -465,135 +732,13 @@ int mz_http_perform(const mz_http_request *req, mz_http_result *res) {
         return -1;                                                            \
     } while (0)
 
-#define SETOPT(opt, val)                                                      \
-    do {                                                                      \
-        if (mz_curl->easy_setopt(ctx.easy, (CURLoption)(opt), (val)) != 0)    \
-            FAIL(MZ_HTTP_ERR_INVALID, MZ_HTTP_KIND_INVALID,                   \
-                 "libcurl rejected option %d", (int)(opt));                   \
-    } while (0)
-
-    SETOPT(MZ_CURLOPT_URL, req->url);
-    SETOPT(MZ_CURLOPT_USERAGENT,
-           (req->user_agent && req->user_agent[0])
-               ? req->user_agent
-               : "mz_http/2.0.0 (MZX module)");
-    SETOPT(MZ_CURLOPT_NOSIGNAL, 1L);
-    SETOPT(MZ_CURLOPT_ACCEPT_ENCODING, ""); /* all supported encodings */
-    SETOPT(MZ_CURLOPT_ERRORBUFFER, curl_errbuf);
-    SETOPT(MZ_CURLOPT_WRITEFUNCTION, write_cb);
-    SETOPT(MZ_CURLOPT_WRITEDATA, (void *)&sink);
-
-    /* TLS: libcurl's defaults are already "verify peer and host", but they
-     * are set explicitly so a build whose defaults change cannot silently
-     * weaken the module. verify_tls == 0 is the documented opt-out. */
-    if (verify_tls) {
-        SETOPT(MZ_CURLOPT_SSL_VERIFYPEER, 1L);
-        SETOPT(MZ_CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        SETOPT(MZ_CURLOPT_SSL_VERIFYPEER, 0L);
-        SETOPT(MZ_CURLOPT_SSL_VERIFYHOST, 0L);
-    }
-
-    if (req->follow_redirects) {
-        long maxredirs = req->max_redirects > 0 ? req->max_redirects
-                                                : MZ_HTTP_MAX_REDIRECTS;
-        SETOPT(MZ_CURLOPT_FOLLOWLOCATION, 1L);
-        SETOPT(MZ_CURLOPT_MAXREDIRS, maxredirs);
-        /* Keep the method and body across 301/302/303, or a POST would
-         * silently turn into a GET mid-flight. */
-        SETOPT(MZ_CURLOPT_POSTREDIR, MZ_CURL_REDIR_POST_ALL);
-    } else {
-        SETOPT(MZ_CURLOPT_FOLLOWLOCATION, 0L);
-    }
-
-    if (timeout_ms > 0)
-        SETOPT(MZ_CURLOPT_TIMEOUT_MS, timeout_ms);
-    else if (req->connect_timeout_ms > 0)
-        SETOPT(MZ_CURLOPT_CONNECTTIMEOUT_MS, req->connect_timeout_ms);
-    else
-        SETOPT(MZ_CURLOPT_CONNECTTIMEOUT_MS, 15000L);
-
-    if (req->connect_timeout_ms > 0 && timeout_ms > 0)
-        SETOPT(MZ_CURLOPT_CONNECTTIMEOUT_MS, req->connect_timeout_ms);
-
-    if (req->want_headers) {
-        hdrs.enabled = 1;
-        SETOPT(MZ_CURLOPT_HEADERFUNCTION, header_cb);
-        SETOPT(MZ_CURLOPT_HEADERDATA, (void *)&hdrs);
-    }
-
-    /* Request headers: caller headers first, then our Content-Type unless
-     * the caller already set one (their explicit choice wins). */
     {
-        int caller_ct = 0;
-        for (size_t i = 0; i < req->header_count; i++) {
-            const char *k = req->headers[i].key;
-            const char *v = req->headers[i].value;
-            size_t need;
-            char *line;
-            if (!k || !v)
-                continue;
-            if (mz_http_eq_ci(k, "content-type"))
-                caller_ct = 1;
-            need = strlen(k) + strlen(v) + 3;
-            line = (char *)malloc(need);
-            if (!line)
-                FAIL(MZ_HTTP_ERR_MEMORY, MZ_HTTP_KIND_MEMORY, "out of memory");
-            snprintf(line, need, "%s: %s", k, v);
-            {
-                struct curl_slist *next = mz_curl->slist_append(ctx.headers, line);
-                free(line);
-                if (!next)
-                    FAIL(MZ_HTTP_ERR_MEMORY, MZ_HTTP_KIND_MEMORY, "out of memory");
-                ctx.headers = next;
-            }
-        }
-        if (!caller_ct && has_body && req->content_type && req->content_type[0]) {
-            size_t need = strlen(req->content_type) + 32;
-            char *line = (char *)malloc(need);
-            if (!line)
-                FAIL(MZ_HTTP_ERR_MEMORY, MZ_HTTP_KIND_MEMORY, "out of memory");
-            snprintf(line, need, "Content-Type: %s", req->content_type);
-            {
-                struct curl_slist *next = mz_curl->slist_append(ctx.headers, line);
-                free(line);
-                if (!next)
-                    FAIL(MZ_HTTP_ERR_MEMORY, MZ_HTTP_KIND_MEMORY, "out of memory");
-                ctx.headers = next;
-            }
-        }
-        if (ctx.headers)
-            SETOPT(MZ_CURLOPT_HTTPHEADER, ctx.headers);
+        const char *cause = apply_options(ctx.easy, req, &sink, &hdrs,
+                                          &sink, &hdrs, &ctx.headers,
+                                          curl_errbuf);
+        if (cause)
+            FAIL(MZ_HTTP_ERR_INVALID, MZ_HTTP_KIND_INVALID, "%s", cause);
     }
-
-    if (req->username && req->username[0]) {
-        SETOPT(MZ_CURLOPT_HTTPAUTH, MZ_CURLAUTH_BASIC);
-        SETOPT(MZ_CURLOPT_USERNAME, req->username);
-        SETOPT(MZ_CURLOPT_PASSWORD, req->password ? req->password : "");
-    }
-
-    /* Method selection. A body-bearing request needs the POST machinery
-     * (POSTFIELDS only takes effect with it), while CUSTOMREQUEST overrides
-     * the verb libcurl puts on the wire. So: enable the body path for any
-     * request with a body, then name the verb explicitly for everything
-     * that is not a plain POST/GET/HEAD. */
-    if (has_body) {
-        SETOPT(MZ_CURLOPT_POST, 1L);
-        SETOPT(MZ_CURLOPT_POSTFIELDS, req->body);
-        SETOPT(MZ_CURLOPT_POSTFIELDSIZE, (long)req->body_len);
-        if (strcmp(req->method, "POST") != 0)
-            SETOPT(MZ_CURLOPT_CUSTOMREQUEST, req->method);
-    } else if (is_get) {
-        SETOPT(MZ_CURLOPT_HTTPGET, 1L);
-    } else if (strcmp(req->method, "POST") == 0) {
-        SETOPT(MZ_CURLOPT_POST, 1L);
-    } else if (strcmp(req->method, "HEAD") == 0) {
-        SETOPT(MZ_CURLOPT_NOBODY, 1L);
-    } else {
-        /* No body (DELETE, OPTIONS, ...): the verb alone. */
-        SETOPT(MZ_CURLOPT_CUSTOMREQUEST, req->method);
-    }
-#undef SETOPT
 
     rc = mz_curl->easy_perform(ctx.easy);
 
@@ -663,4 +808,111 @@ void mz_http_result_free(mz_http_result *res) {
     free(res->content_type);
     free(res->final_url);
     memset(res, 0, sizeof *res);
+}
+
+/* Runs one transfer to completion on a private multi handle. Used by the
+ * download path, where the body is written to disk by a worker: keeping it
+ * off the shared multi means a multi-gigabyte download cannot stall the
+ * small requests multiplexed on the engine's I/O thread. */
+int mz_http_xfer_perform_blocking(mz_http_xfer *x, mz_http_result *out) {
+    typedef void CURLM_T;
+    typedef CURLM_T *(*fn_multi_init)(void);
+    typedef int (*fn_multi_cleanup)(CURLM_T *);
+    typedef int (*fn_multi_add)(CURLM_T *, void *);
+    typedef int (*fn_multi_remove)(CURLM_T *, void *);
+    typedef int (*fn_multi_perform)(CURLM_T *, int *);
+    typedef int (*fn_multi_poll)(CURLM_T *, void *, int, int, int *);
+    typedef struct {
+        int msg;
+        void *easy_handle;
+        union {
+            void *whatever;
+            int result;
+        } data;
+    } curl_msg_t;
+    typedef curl_msg_t *(*fn_multi_info_read)(CURLM_T *, int *);
+
+    void *h;
+    fn_multi_init m_init;
+    fn_multi_cleanup m_cleanup;
+    fn_multi_add m_add;
+    fn_multi_remove m_remove;
+    fn_multi_perform m_perform;
+    fn_multi_poll m_poll;
+    fn_multi_info_read m_info_read;
+    CURLM_T *multi;
+    void *easy;
+    int running = 0;
+    int done = 0;
+    int curl_rc = 0;
+
+    if (!x || !out)
+        return -1;
+    h = dlopen("libcurl.so.4", RTLD_NOW | RTLD_LOCAL);
+    if (!h)
+        h = dlopen("libcurl.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        memset(out, 0, sizeof *out);
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = MZ_HTTP_KIND_TRANSPORT;
+        mz_http_seterr(out->error, sizeof out->error, "libcurl is unavailable");
+        return -1;
+    }
+    *(void **)(&m_init) = dlsym(h, "curl_multi_init");
+    *(void **)(&m_cleanup) = dlsym(h, "curl_multi_cleanup");
+    *(void **)(&m_add) = dlsym(h, "curl_multi_add_handle");
+    *(void **)(&m_remove) = dlsym(h, "curl_multi_remove_handle");
+    *(void **)(&m_perform) = dlsym(h, "curl_multi_perform");
+    *(void **)(&m_poll) = dlsym(h, "curl_multi_poll");
+    *(void **)(&m_info_read) = dlsym(h, "curl_multi_info_read");
+    if (!m_init || !m_cleanup || !m_add || !m_remove || !m_perform ||
+        !m_poll || !m_info_read) {
+        dlclose(h);
+        memset(out, 0, sizeof *out);
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = MZ_HTTP_KIND_TRANSPORT;
+        mz_http_seterr(out->error, sizeof out->error,
+                       "libcurl lacks the multi interface");
+        return -1;
+    }
+    multi = m_init();
+    if (!multi) {
+        dlclose(h);
+        memset(out, 0, sizeof *out);
+        out->code = MZ_HTTP_ERR_MEMORY;
+        out->kind = MZ_HTTP_KIND_MEMORY;
+        mz_http_seterr(out->error, sizeof out->error, "out of memory");
+        return -1;
+    }
+    easy = mz_http_xfer_easy(x);
+    if (m_add(multi, easy) != 0) {
+        m_cleanup(multi);
+        dlclose(h);
+        memset(out, 0, sizeof *out);
+        out->code = MZ_HTTP_ERR_TRANSPORT;
+        out->kind = MZ_HTTP_KIND_TRANSPORT;
+        mz_http_seterr(out->error, sizeof out->error,
+                       "libcurl refused to start the transfer");
+        return -1;
+    }
+    while (!done) {
+        int queued = 0;
+        curl_msg_t *msg;
+        if (m_perform(multi, &running) != 0)
+            break;
+        while ((msg = m_info_read(multi, &queued)) != NULL) {
+            if (msg->msg == 1 /* CURLMSG_DONE */ && msg->easy_handle == easy) {
+                curl_rc = msg->data.result;
+                done = 1;
+            }
+        }
+        if (!done && running > 0)
+            m_poll(multi, NULL, 0, 100, NULL);
+        if (!done && running == 0 && m_perform(multi, &running) != 0)
+            break;
+    }
+    m_remove(multi, easy);
+    m_cleanup(multi);
+    dlclose(h);
+    return mz_http_xfer_finish(x, curl_rc, out);
 }
