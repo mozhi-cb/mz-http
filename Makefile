@@ -49,6 +49,7 @@ $(BUILD)/mz-http.so: $(MOD_SRC) src/mz_future.c src/mz_future.h \
 test:
 	bash tests/run_core_test.sh
 	bash tests/run_future_test.sh
+	bash tests/run_h2_test.sh
 
 sanitize:
 	CC="$(CC)" \
@@ -57,11 +58,15 @@ sanitize:
 		BUILD_DIR="$(BUILD)/sanitize" bash tests/run_core_test.sh
 	CC="$(CC)" SANITIZE=address,undefined BUILD_DIR="$(BUILD)/sanitize" \
 		bash tests/run_future_test.sh
+	CC="$(CC)" SANITIZE=address,undefined BUILD_DIR="$(BUILD)/sanitize" \
+		bash tests/run_h2_test.sh
 
 # Data races are invisible to ASan; the futures engine needs TSan as well.
 sanitize-thread:
 	CC="$(CC)" SANITIZE=thread BUILD_DIR="$(BUILD)/tsan" \
 		bash tests/run_future_test.sh
+	CC="$(CC)" SANITIZE=thread BUILD_DIR="$(BUILD)/tsan" \
+		bash tests/run_h2_test.sh
 
 package: $(BUILD)/mz-http.so
 	cd tools/mzxpkg && $(GO) build -trimpath -o ../../$(BUILD)/mzxpkg .
