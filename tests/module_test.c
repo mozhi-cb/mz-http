@@ -112,7 +112,7 @@ static void test_descriptor(const mz_module_desc *desc) {
           "identity: descriptor name matches [package] name");
     CHECK(strcmp(desc->version, "2.0.0") == 0, "identity: version is 2.0.0");
     CHECK(desc->abi == MZX_ABI_VERSION, "identity: reports ABI 1");
-    CHECK(desc->export_count == 17, "exports: 17 functions");
+    CHECK(desc->export_count == 33, "exports: 33 functions (sync + futures)");
     CHECK(mz_module_init2(NULL) == desc, "init2 falls back to the v1 descriptor");
     CHECK(mz_module_capabilities() == 0, "capabilities: no callbacks claimed");
 
@@ -124,6 +124,13 @@ static void test_descriptor(const mz_module_desc *desc) {
             {"is_server_error", 1},{"describe_response", 1},{"json_query", 1},
             {"json_stringify", 1}, {"put_json", 2},      {"patch_json", 2},
             {"delete", 1},         {"request_raw", 1},
+            /* futures: handles in, handles out */
+            {"get_async", 1},      {"post_async", 1},   {"put_async", 1},
+            {"patch_async", 1},    {"delete_async", 1}, {"request_async", 1},
+            {"download_async", 2}, {"await", 1},        {"then", 2},
+            {"catch", 2},          {"cancel", 1},       {"release", 1},
+            {"all", 1},            {"race", 1},         {"any", 1},
+            {"all_settled", 1},
         };
         for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
             const mz_export *exp = find_export(desc, want[i].name);
@@ -782,6 +789,212 @@ static void test_v2_exports(const mz_module_desc *desc, const char *base) {
     }
 }
 
+/* ---- futures over the module boundary -------------------------------- */
+
+/* Reads the integer handle out of an *_async result map. Returns 0 on any
+ * shape error, after recording the failure. */
+static long long async_handle(const char *who, const mz_value *r) {
+    const mz_value *ok = get(r, "ok");
+    const mz_value *h = get(r, "handle");
+    char label[128];
+    snprintf(label, sizeof label, "%s: returns a handle", who);
+    if (!ok || ok->type != MZ_VALUE_BOOL || ok->as.b != 1 || !h ||
+        h->type != MZ_VALUE_INT) {
+        const mz_value *err = get(r, "error");
+        g_fail++;
+        printf("  FAIL %s\n", label);
+        printf("         (%s:%d) error=%s\n", __FILE__, __LINE__,
+               err && err->type == MZ_VALUE_STRING ? err->as.s.ptr : "(none)");
+        return 0;
+    }
+    g_pass++;
+    printf("  ok   %s\n", label);
+    return (long long)h->as.i;
+}
+
+static void test_futures(const mz_module_desc *desc, const char *base) {
+    char url[256];
+
+    printf("-- futures: get_async + await\n");
+    snprintf(url, sizeof url, "%s/health", base);
+    {
+        mz_value *r = call1(desc, "get_async", mz_value_string_new(url));
+        long long h = async_handle("get_async", r);
+        if (h) {
+            mz_value *a = call2(desc, "await", mz_value_int_new(h),
+                                mz_value_int_new(15000));
+            const mz_value *ok = get(a, "ok");
+            const mz_value *status = get(a, "status");
+            const mz_value *body = get(a, "body");
+            CHECK(ok && ok->type == MZ_VALUE_BOOL && ok->as.b == 1,
+                  "await: the request completed");
+            CHECK(status && status->type == MZ_VALUE_INT &&
+                      status->as.i == 200,
+                  "await: status 200");
+            CHECK(body && body->type == MZ_VALUE_STRING &&
+                      strcmp(body->as.s.ptr, "OK") == 0,
+                  "await: body is the response body");
+            if (a && a->type == MZ_VALUE_MAP)
+                mz_value_free(a);
+            {
+                mz_value *rel = call1(desc, "release", mz_value_int_new(h));
+                const mz_value *rok = get(rel, "ok");
+                CHECK(rok && rok->as.b == 1, "release: frees the future");
+                if (rel && rel->type == MZ_VALUE_MAP)
+                    mz_value_free(rel);
+            }
+            /* The handle must not be usable after release. */
+            {
+                mz_value *again = call1(desc, "await", mz_value_int_new(h));
+                CHECK(again && again->type == MZ_VALUE_ERROR,
+                      "await: rejects a released handle");
+                mz_value_free(again);
+            }
+        }
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    printf("-- futures: HTTP errors keep their response\n");
+    snprintf(url, sizeof url, "%s/missing", base);
+    {
+        mz_value *r = call1(desc, "get_async", mz_value_string_new(url));
+        long long h = async_handle("get_async (404)", r);
+        if (h) {
+            mz_value *a = call2(desc, "await", mz_value_int_new(h),
+                                mz_value_int_new(15000));
+            const mz_value *ok = get(a, "ok");
+            const mz_value *status = get(a, "status");
+            const mz_value *kind = get(a, "kind");
+            CHECK(ok && ok->as.b == 0, "await 404: reports failure");
+            CHECK(status && status->type == MZ_VALUE_INT &&
+                      status->as.i == 404,
+                  "await 404: keeps the status");
+            CHECK(kind && kind->type == MZ_VALUE_STRING &&
+                      strcmp(kind->as.s.ptr, "http") == 0,
+                  "await 404: classifies it as http, not a transport error");
+            if (a && a->type == MZ_VALUE_MAP)
+                mz_value_free(a);
+            mz_value_free(call1(desc, "release", mz_value_int_new(h)));
+        }
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    printf("-- futures: cancel\n");
+    snprintf(url, sizeof url, "%s/slow?ms=3000", base);
+    {
+        mz_value *r = call1(desc, "get_async", mz_value_string_new(url));
+        long long h = async_handle("get_async (slow)", r);
+        if (h) {
+            mz_value *c = call1(desc, "cancel", mz_value_int_new(h));
+            const mz_value *ok = get(c, "ok");
+            CHECK(ok && ok->as.b == 1, "cancel: accepted");
+            if (c && c->type == MZ_VALUE_MAP)
+                mz_value_free(c);
+            {
+                mz_value *a = call2(desc, "await", mz_value_int_new(h),
+                                    mz_value_int_new(20000));
+                const mz_value *aok = get(a, "ok");
+                CHECK(aok && aok->as.b == 0, "cancel: the await reports failure");
+                if (a && a->type == MZ_VALUE_MAP)
+                    mz_value_free(a);
+            }
+            mz_value_free(call1(desc, "release", mz_value_int_new(h)));
+        }
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    printf("-- futures: all\n");
+    {
+        char u1[256], u2[256], u3[256];
+        mz_value *handles;
+        mz_value *r1, *r2, *r3;
+        mz_value *list;
+        snprintf(u1, sizeof u1, "%s/health", base);
+        snprintf(u2, sizeof u2, "%s/json", base);
+        snprintf(u3, sizeof u3, "%s/empty", base);  /* GET-friendly */
+        r1 = call1(desc, "get_async", mz_value_string_new(u1));
+        r2 = call1(desc, "get_async", mz_value_string_new(u2));
+        r3 = call1(desc, "get_async", mz_value_string_new(u3));
+        handles = mz_value_array_new(3);
+        mz_value_array_push(handles, mz_value_int_new((long long)get(r1, "handle")->as.i));
+        mz_value_array_push(handles, mz_value_int_new((long long)get(r2, "handle")->as.i));
+        mz_value_array_push(handles, mz_value_int_new((long long)get(r3, "handle")->as.i));
+        list = call1(desc, "all", handles);
+        {
+            const mz_value *ok = get(list, "ok");
+            const mz_value *h = get(list, "handle");
+            CHECK(ok && ok->as.b == 1 && h && h->type == MZ_VALUE_INT,
+                  "all: creates a combinator handle");
+            if (h && h->type == MZ_VALUE_INT) {
+                mz_value *a = call2(desc, "await",
+                                    mz_value_int_new(h->as.i),
+                                    mz_value_int_new(20000));
+                const mz_value *aok = get(a, "ok");
+                CHECK(aok && aok->as.b == 1, "all: completes when all succeed");
+                if (!aok || aok->as.b != 1) {
+                    const mz_value *e = get(a, "error");
+                    printf("         [diag] all error=%s\n",
+                           e && e->type == MZ_VALUE_STRING ? e->as.s.ptr
+                                                           : "(none)");
+                }
+                if (a && a->type == MZ_VALUE_MAP)
+                    mz_value_free(a);
+                mz_value_free(call1(desc, "release",
+                                    mz_value_int_new(h->as.i)));
+            }
+        }
+        if (list && list->type == MZ_VALUE_MAP)
+            mz_value_free(list);
+        mz_value_free(r1);
+        mz_value_free(r2);
+        mz_value_free(r3);
+    }
+
+    printf("-- futures: slot exhaustion is reported, not crashed\n");
+    {
+        mz_value *held[80];
+        size_t held_n = 0;
+        int saw_error = 0;
+        snprintf(url, sizeof url, "%s/slow?ms=1200", base);
+        for (size_t i = 0; i < 80; i++) {
+            mz_value *r = call1(desc, "get_async", mz_value_string_new(url));
+            if (r && r->type == MZ_VALUE_ERROR) {
+                saw_error = 1;
+                mz_value_free(r);
+                break;
+            }
+            held[held_n++] = r;
+        }
+        CHECK(saw_error, "get_async: reports an error past the slot limit");
+        for (size_t i = 0; i < held_n; i++) {
+            const mz_value *h = get(held[i], "handle");
+            if (h && h->type == MZ_VALUE_INT) {
+                mz_value *a = call2(desc, "await",
+                                    mz_value_int_new(h->as.i),
+                                    mz_value_int_new(20000));
+                if (a && a->type == MZ_VALUE_MAP)
+                    mz_value_free(a);
+                mz_value_free(call1(desc, "release",
+                                    mz_value_int_new(h->as.i)));
+            }
+            if (held[i] && held[i]->type == MZ_VALUE_MAP)
+                mz_value_free(held[i]);
+        }
+    }
+
+    printf("-- futures: then/catch are explicit about being unavailable\n");
+    {
+        mz_value *r = call2(desc, "then", mz_value_int_new(0),
+                            mz_value_map_new(1));
+        CHECK(r && r->type == MZ_VALUE_ERROR,
+              "then: reports not-implemented rather than pretending");
+        mz_value_free(r);
+    }
+}
+
 int main(int argc, char **argv) {
     const mz_module_desc *desc = mz_module_init();
 
@@ -796,6 +1009,7 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         test_transport(desc, argv[1]);
         test_v2_exports(desc, argv[1]);
+        test_futures(desc, argv[1]);
     }
     else {
         g_fail++;

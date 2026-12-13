@@ -63,12 +63,14 @@ echo "== compiling the module shared library"
 "$CC" -std=c11 $CFLAGS -Wall -Wextra -Wpedantic -Werror -fPIC \
     -I"$ROOT/include" -I"$ROOT/sdk/include" \
     -shared \
+    -I"$ROOT/src" \
     "$ROOT/src/mz_http_module.c" \
     "$ROOT/src/mz_http_util.c" \
     "$ROOT/src/mz_http_transport.c" \
     "$ROOT/src/mz_http_json.c" \
+    "$ROOT/src/mz_future.c" \
     "$ROOT/sdk/mzx_value_helpers.c" \
-    -ldl $LDFLAGS -o "$BUILD/mz-http.so"
+    -ldl -lpthread $LDFLAGS -o "$BUILD/mz-http.so"
 
 echo "== compiling and running the ABI adapter tests"
 "$CC" -std=c11 $CFLAGS -Wall -Wextra -Wpedantic -Werror \
@@ -77,9 +79,11 @@ echo "== compiling and running the ABI adapter tests"
     "$ROOT/src/mz_http_util.c" \
     "$ROOT/src/mz_http_transport.c" \
     "$ROOT/src/mz_http_json.c" \
+    -I"$ROOT/src" \
+    "$ROOT/src/mz_future.c" \
     "$ROOT/tests/module_test.c" \
     "$ROOT/sdk/mzx_value_helpers.c" \
-    -ldl $LDFLAGS -o "$BUILD/module_test"
+    -ldl -lpthread $LDFLAGS -o "$BUILD/module_test"
 "$BUILD/module_test" "http://127.0.0.1:$PORT"
 
 echo "== module exports"

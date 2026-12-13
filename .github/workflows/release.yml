@@ -108,8 +108,45 @@ jobs:
       - name: Run the suite under ASan/UBSan
         run: make sanitize
 
+      # ASan cannot see data races, and the futures engine is the first
+      # threaded code in this module. TSan is a separate leg on purpose.
+      - name: Run the futures engine under TSan
+        run: make sanitize-thread
+
       - name: Test the container writer and verifier
         run: cd tools/mzxpkg && go test ./... && go vet ./...
+
+      # The module ships for both architectures, but CI otherwise only ever
+      # compiles on the runner's own architecture. A cross build of every
+      # translation unit for the other triple catches size_t/int-width and
+      # alignment mistakes that a native x86_64 build cannot.
+      - name: Cross-compile every translation unit for the other architecture
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) PAIRS="aarch64-linux-gnu:x86_64-linux-gnu" ;;
+            *)             PAIRS="x86_64-linux-gnu:aarch64-linux-gnu" ;;
+          esac
+          HOST="${PAIRS%%:*}"; TARGET="${PAIRS##*:}"
+          echo "cross-checking $TARGET (from $HOST libraries)"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libcurl4-openssl-dev:arm64 >/dev/null 2>&1 || \
+            sudo apt-get install -y -qq gcc-aarch64-linux-gnu >/dev/null
+          XCC="${TARGET}-gcc"
+          command -v "$XCC" >/dev/null || XCC="${TARGET}-gcc-12"
+          command -v "$XCC" >/dev/null || { echo "::error::no cross compiler for $TARGET"; exit 1; }
+          # Every source file that ends up in the container, compiled for the
+          # other architecture. Curl headers are the host's; only the option
+          # constants and struct layouts are used here, which are identical
+          # across architectures, and the link step happens in the real
+          # aarch64 job.
+          for f in src/mz_http_module.c src/mz_http_util.c src/mz_http_transport.c \
+                   src/mz_http_json.c src/mz_future.c; do
+            echo "  cross-compiling $f"
+            "$XCC" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -c \
+              -Iinclude -Isdk/include -Isrc "$f" -o "/tmp/$(basename "$f" .c).o"
+          done
+          echo "cross-compile ok for $TARGET"
 
       - name: Cross-check the module exports against the manifest
         run: |

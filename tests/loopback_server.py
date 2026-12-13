@@ -10,6 +10,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Handler(BaseHTTPRequestHandler):
+    # A cancelled request closes the socket while the server is still writing.
+    # That is exactly what the cancellation tests provoke, so it must not
+    # dump a traceback that looks like a failure during a green run.
+    def handle_one_request(self):
+        try:
+            BaseHTTPRequestHandler.handle_one_request(self)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):  # keep test output clean

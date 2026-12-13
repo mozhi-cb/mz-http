@@ -32,24 +32,36 @@ MZX_OUT  := $(BUILD)/$(ARTIFACT)
 CORE_SRC := src/mz_http_util.c src/mz_http_transport.c src/mz_http_json.c
 MOD_SRC  := src/mz_http_module.c $(CORE_SRC) sdk/mzx_value_helpers.c
 
-.PHONY: all test sanitize package verify clean fmt
+.PHONY: all test sanitize sanitize-thread package verify clean fmt
 
 all: $(BUILD)/mz-http.so
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/mz-http.so: $(MOD_SRC) include/mz_http.h sdk/include/mzx_abi.h | $(BUILD)
-	$(CC) $(CFLAGS) -fPIC $(INCLUDES) -shared $(MOD_SRC) -ldl -o $@
+# The futures engine is compiled into the module: get_async and friends are
+# exports, not an optional add-on. pthread is required by the worker pool.
+$(BUILD)/mz-http.so: $(MOD_SRC) src/mz_future.c src/mz_future.h \
+		include/mz_http.h sdk/include/mzx_abi.h | $(BUILD)
+	$(CC) $(CFLAGS) -fPIC -Isrc $(INCLUDES) -shared $(MOD_SRC) src/mz_future.c \
+		-ldl -lpthread -o $@
 
 test:
 	bash tests/run_core_test.sh
+	bash tests/run_future_test.sh
 
 sanitize:
 	CC="$(CC)" \
 		CFLAGS="-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer" \
 		LDFLAGS="-fsanitize=address,undefined" \
 		BUILD_DIR="$(BUILD)/sanitize" bash tests/run_core_test.sh
+	CC="$(CC)" SANITIZE=address,undefined BUILD_DIR="$(BUILD)/sanitize" \
+		bash tests/run_future_test.sh
+
+# Data races are invisible to ASan; the futures engine needs TSan as well.
+sanitize-thread:
+	CC="$(CC)" SANITIZE=thread BUILD_DIR="$(BUILD)/tsan" \
+		bash tests/run_future_test.sh
 
 package: $(BUILD)/mz-http.so
 	cd tools/mzxpkg && $(GO) build -trimpath -o ../../$(BUILD)/mzxpkg .

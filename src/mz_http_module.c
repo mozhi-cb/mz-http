@@ -36,6 +36,8 @@
 #include "mzx_abi.h"
 
 #include "mz_http_internal.h"
+#include "mz_future.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +157,7 @@ typedef struct {
     int verify_tls;                         /* 1 unless verify_tls=false      */
     int want_headers;
     int raw;                                /* return {body, headers, ...}    */
+    char *download_path;                    /* *_async download destination   */
 } request_spec;
 
 static void spec_free(request_spec *spec) {
@@ -167,6 +170,7 @@ static void spec_free(request_spec *spec) {
     free(spec->user_agent);
     free(spec->username);
     free(spec->password);
+    free(spec->download_path);
     memset(spec, 0, sizeof *spec);
 }
 
@@ -1235,6 +1239,616 @@ static mz_value *ex_request_raw(const mz_value *args, size_t argc) {
 /* module descriptor                                                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* asynchronous requests (futures)                                     */
+/* ------------------------------------------------------------------ */
+/*
+ * Mozhi values cannot carry a pointer, so a future crosses the module
+ * boundary as an integer handle: low 32 bits are a generation counter and
+ * the high bits index a fixed slot table. The generation makes a stale
+ * handle fail cleanly after its slot was reused, instead of aliasing a
+ * different request.
+ *
+ * The request spec points into the argument tree, which the host frees as
+ * soon as the export returns, so every job gets a deep copy before it is
+ * submitted. The copy lives until the handle is released, which is what
+ * keeps the worker's mz_http_request pointers valid.
+ *
+ * then()/catch() take a request spec rather than a Mozhi callback. ABI v2
+ * callbacks are documented as serialized against all other Mozhi
+ * evaluation, so calling one from a worker thread while the caller is
+ * blocked in await() would deadlock against the caller's own runtime
+ * lock. Request chaining keeps the whole path inside C.
+ */
+
+#define MZ_FUT_SLOTS 64
+
+typedef struct {
+    int in_use;
+    unsigned long long serial;
+    mz_future *f;              /* owned reference (NULL for combinator slots) */
+    mz_http_request *req;      /* owned deep copy; freed on release */
+    char *method, *url, *body, *content_type, *user_agent;
+    char *username, *password, *download_path;
+    mz_http_header *headers;
+    size_t header_count;
+    int is_download;
+} fut_slot;
+
+static fut_slot g_slots[MZ_FUT_SLOTS];
+static pthread_mutex_t g_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long g_slot_serial = 0;
+
+static const char *state_name(mz_future_state st) {
+    switch (st) {
+    case MZ_FUTURE_PENDING:          return "pending";
+    case MZ_FUTURE_RUNNING:          return "running";
+    case MZ_FUTURE_COMPLETED:        return "completed";
+    case MZ_FUTURE_FAILED:           return "failed";
+    case MZ_FUTURE_CANCELLED:        return "cancelled";
+    case MZ_FUTURE_CANCEL_REQUESTED: return "cancelling";
+    }
+    return "unknown";
+}
+
+/* Frees the deep copy a slot owns. Safe on a partially built slot. */
+static void fut_slot_clear_request(fut_slot *s) {
+    free(s->req);
+    s->req = NULL;
+    free(s->method); s->method = NULL;
+    free(s->url); s->url = NULL;
+    free(s->body); s->body = NULL;
+    free(s->content_type); s->content_type = NULL;
+    free(s->user_agent); s->user_agent = NULL;
+    free(s->username); s->username = NULL;
+    free(s->password);
+    s->password = NULL;
+    free(s->download_path); s->download_path = NULL;
+    for (size_t i = 0; i < s->header_count; i++) {
+        free((void *)s->headers[i].key);
+        free((void *)s->headers[i].value);
+    }
+    free(s->headers);
+    s->headers = NULL;
+    s->header_count = 0;
+}
+
+/* Drops every resource of a slot. Caller holds g_slots_lock. */
+static void fut_slot_release_locked(fut_slot *s) {
+    if (s->f) {
+        mz_future_release(s->f);
+        s->f = NULL;
+    }
+    fut_slot_clear_request(s);
+    s->in_use = 0;
+    s->is_download = 0;
+}
+
+static unsigned long long fut_handle_of(const fut_slot *s) {
+    return (s->serial & 0xFFFFFFFFull) |
+           ((unsigned long long)(s - g_slots) << 32);
+}
+
+/* Resolves a handle to its slot, or NULL with errbuf set. Caller unlocks. */
+static fut_slot *fut_slot_get(unsigned long long handle, const char *who,
+                              char *errbuf, size_t errlen) {
+    unsigned long long serial = handle & 0xFFFFFFFFull;
+    size_t index = (size_t)(handle >> 32);
+    fut_slot *s;
+    pthread_mutex_lock(&g_slots_lock);
+    if (index >= MZ_FUT_SLOTS) {
+        pthread_mutex_unlock(&g_slots_lock);
+        snprintf(errbuf, errlen, "%s: no such future (bad handle)", who);
+        return NULL;
+    }
+    s = &g_slots[index];
+    if (!s->in_use || s->serial != serial) {
+        pthread_mutex_unlock(&g_slots_lock);
+        snprintf(errbuf, errlen,
+                 "%s: no such future (released or stale handle)", who);
+        return NULL;
+    }
+    return s;
+}
+
+/* Claims a free slot under the lock, or NULL when all are busy. */
+static fut_slot *fut_slot_claim(void) {
+    fut_slot *s = NULL;
+    pthread_mutex_lock(&g_slots_lock);
+    for (size_t i = 0; i < MZ_FUT_SLOTS; i++) {
+        if (!g_slots[i].in_use) {
+            s = &g_slots[i];
+            memset(s, 0, sizeof *s);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_slots_lock);
+    return s;
+}
+
+static void fut_slot_publish(fut_slot *s, mz_future *f, int is_download) {
+    pthread_mutex_lock(&g_slots_lock);
+    s->serial = ++g_slot_serial;
+    s->f = f;
+    s->is_download = is_download;
+    s->in_use = 1;
+    pthread_mutex_unlock(&g_slots_lock);
+}
+
+static void fut_slot_abandon(fut_slot *s) {
+    pthread_mutex_lock(&g_slots_lock);
+    fut_slot_clear_request(s);
+    s->in_use = 0;
+    pthread_mutex_unlock(&g_slots_lock);
+}
+
+/* Deep-copies a validated spec into the slot's owned request. */
+static int fut_slot_fill(fut_slot *s, const request_spec *spec,
+                         const char *default_content_type, spec_ctx *ctx) {
+    mz_http_request *req = (mz_http_request *)calloc(1, sizeof *req);
+    const char *ctype;
+    if (!req) {
+        spec_fail(ctx, "out of memory");
+        return -1;
+    }
+    /* The Content-Type header wins over the export's default, exactly as the
+     * synchronous send path decides it. */
+    ctype = spec_header(spec, "content-type");
+    if (!ctype)
+        ctype = default_content_type;
+    s->method = strdup(spec->method);
+    s->url = spec->url ? strdup(spec->url) : NULL;
+    s->body = spec->body ? (char *)malloc(spec->body_len + 1) : NULL;
+    if (s->body)
+        memcpy(s->body, spec->body, spec->body_len + 1);
+    if (spec->download_path) {
+        s->download_path = strdup(spec->download_path);
+        if (!s->download_path) {
+            free(req);
+            spec_fail(ctx, "out of memory");
+            return -1;
+        }
+    }
+    s->content_type = ctype ? strdup(ctype) : NULL;
+    s->user_agent = spec->user_agent ? strdup(spec->user_agent) : NULL;
+    s->username = spec->username ? strdup(spec->username) : NULL;
+    s->password = spec->password ? strdup(spec->password) : NULL;
+    if (spec->header_count) {
+        s->headers = (mz_http_header *)calloc(spec->header_count,
+                                              sizeof *s->headers);
+        if (s->headers) {
+            for (size_t i = 0; i < spec->header_count; i++) {
+                s->headers[i].key = strdup(spec->keys[i]);
+                s->headers[i].value = strdup(spec->values[i]);
+                s->header_count = i + 1;
+                if (!s->headers[i].key || !s->headers[i].value)
+                    break;
+            }
+        }
+    }
+    if (!s->url || !s->method || (spec->body && !s->body) ||
+        (ctype && !s->content_type) ||
+        (spec->user_agent && !s->user_agent) ||
+        (spec->username && !s->username) ||
+        (spec->password && !s->password) ||
+        (spec->header_count && s->header_count != spec->header_count)) {
+        free(req);
+        spec_fail(ctx, "out of memory");
+        return -1;
+    }
+    req->method = s->method;
+    req->url = s->url;
+    req->body = s->body;
+    req->body_len = spec->body ? spec->body_len : 0;
+    req->content_type = s->content_type;
+    req->headers = s->header_count ? s->headers : NULL;
+    req->header_count = s->header_count;
+    req->timeout_ms = spec->has_timeout ? spec->timeout_ms : 0;
+    req->connect_timeout_ms =
+        spec->has_connect_timeout ? spec->connect_timeout_ms : 0;
+    req->user_agent = s->user_agent;
+    req->username = s->username;
+    req->password = s->password;
+    req->follow_redirects = spec->follow_redirects;
+    req->max_redirects = spec->has_max_redirects ? spec->max_redirects : 0;
+    req->verify_tls = spec->verify_tls;
+    req->want_headers = 1;
+    s->req = req;
+    return 0;
+}
+
+/* Shared body of every *_async export. `default_method` is the verb implied
+ * by the export name; `is_download` selects the download job. */
+static mz_value *fut_start(const mz_value *args, const char *who,
+                           const char *default_method,
+                           const char *default_content_type,
+                           const char *download_path) {
+    spec_ctx ctx;
+    request_spec spec;
+    fut_slot *s;
+    mz_future *f;
+    unsigned long long handle;
+    const char *ctype;
+    const char *ua;
+
+    /* Per-call: a shared buffer would be a data race between two exports,
+     * and the runtime may evaluate them from different threads. */
+    char errbuf[MZM_ERROR_CAP];
+
+    memset(&ctx, 0, sizeof ctx);
+    ctx.who = who;
+    ctx.err = errbuf;
+    ctx.errcap = sizeof errbuf;
+    errbuf[0] = '\0';
+
+    if (spec_from_args(args, &ctx, &spec, 1) != 0)
+        return mz_value_error_new(errbuf[0] ? errbuf : "invalid spec");
+    if (!spec.url) {
+        spec_free(&spec);
+        return mz_value_error_new("mz_http: a request spec needs a url");
+    }
+    if (!spec.method[0] && default_method) {
+        snprintf(spec.method, sizeof spec.method, "%s", default_method);
+    }
+    /* A default Content-Type is a courtesy for body requests only; an
+     * explicit header always wins. */
+    ctype = spec_header(&spec, "content-type");
+    if (ctype || !spec.body)
+        default_content_type = NULL;
+    if (download_path) {
+        spec.download_path = strdup(download_path);
+        if (!spec.download_path) {
+            spec_free(&spec);
+            return mz_value_error_new("mz_http: out of memory");
+        }
+    }
+    ua = spec.user_agent ? spec.user_agent : spec_header(&spec, "user-agent");
+    if (ua && !spec.user_agent) {
+        spec.user_agent = strdup(ua);
+        if (!spec.user_agent) {
+            spec_free(&spec);
+            return mz_value_error_new("mz_http: out of memory");
+        }
+    }
+
+    s = fut_slot_claim();
+    if (!s) {
+        spec_free(&spec);
+        return mz_value_error_new(
+            "mz_http: too many live futures; release finished ones");
+    }
+    if (fut_slot_fill(s, &spec, default_content_type, &ctx) != 0) {
+        spec_free(&spec);
+        fut_slot_abandon(s);
+        return mz_value_error_new(errbuf[0] ? errbuf : "out of memory");
+    }
+    spec_free(&spec);
+
+    f = download_path ? mz_future_download(s->req, s->download_path)
+                      : mz_future_http(s->req);
+    if (!f) {
+        fut_slot_abandon(s);
+        return mz_value_error_new("mz_http: could not start the request");
+    }
+    fut_slot_publish(s, f, download_path != NULL);
+    handle = fut_handle_of(s);
+
+    {
+        mz_value *result = ok_map(4);
+        if (!result || result->type == MZ_VALUE_ERROR) {
+            mz_value_free(result);
+            return mz_value_error_new("mz_http: out of memory");
+        }
+        PUT(result, "handle", mz_value_int_new((long long)handle));
+        PUT(result, "state", mz_value_string_new(state_name(
+                                 mz_future_state_of(f))));
+        return result;
+    }
+}
+
+/* ---- result shaping for settled futures ---- */
+
+/* Builds the {ok, ...} map for a settled future, using the same shapes the
+ * synchronous exports return so callers do not learn two result formats. */
+static mz_value *fut_result_value(const char *who, fut_slot *s) {
+    mz_future_value v;
+    mz_future_state st;
+
+    if (!s->f)
+        return mz_value_error_new("mz_http: future has no engine object");
+    st = mz_future_state_of(s->f);
+    if (st == MZ_FUTURE_PENDING || st == MZ_FUTURE_RUNNING ||
+        st == MZ_FUTURE_CANCEL_REQUESTED)
+        return NULL; /* not settled yet */
+
+    memset(&v, 0, sizeof v);
+    if (st == MZ_FUTURE_CANCELLED) {
+        mz_value *out = fail_map_kind(who, "request was cancelled",
+                                      "cancelled");
+        return out;
+    }
+    if (!mz_future_get(s->f, &v))
+        return mz_value_error_new("mz_http: future has no recorded outcome");
+
+    {
+        int ok = (st == MZ_FUTURE_COMPLETED);
+        mz_value *out;
+        mz_http_result *res = &v.result;
+        if (ok) {
+            out = raw_result(who, res);
+        } else if (v.had_response) {
+            /* The response arrived but was not a success: keep the status and
+             * the body, exactly as request_raw does. */
+            out = raw_result(who, res);
+            if (out && out->type == MZ_VALUE_MAP) {
+                mz_value_map_set(out, "ok", mz_value_bool_new(0));
+                mz_value_map_set(out, "error",
+                                 mz_value_string_new(v.error[0] ? v.error
+                                                                : "request failed"));
+                if (!map_key_present(out, "kind"))
+                    mz_value_map_set(out, "kind",
+                                     mz_value_string_new("http"));
+            }
+        } else {
+            out = fail_map_kind(who, res->error[0] ? res->error
+                                                   : "request failed",
+                                mz_http_kind_str(res->kind));
+        }
+        mz_future_value_clear(&v);
+        return out;
+    }
+}
+
+/* Reads a future handle from args[0]; returns the slot or NULL. */
+static fut_slot *fut_arg_slot(const mz_value *args, const char *who,
+                              char *errbuf, size_t errlen) {
+    const mz_value *h = arg_at(args, 0);
+    if (!h || h->type != MZ_VALUE_INT) {
+        snprintf(errbuf, errlen, "%s: expected a future handle", who);
+        return NULL;
+    }
+    return fut_slot_get((unsigned long long)h->as.i, who, errbuf, errlen);
+}
+
+/* ---- exports ---- */
+
+static mz_value *ex_get_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "get_async", "GET", NULL, NULL);
+}
+
+static mz_value *ex_post_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "post_async", "POST", "application/json", NULL);
+}
+
+static mz_value *ex_put_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "put_async", "PUT", "application/json", NULL);
+}
+
+static mz_value *ex_patch_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "patch_async", "PATCH", "application/json", NULL);
+}
+
+static mz_value *ex_delete_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "delete_async", "DELETE", NULL, NULL);
+}
+
+/* request_async honours the spec's own "method" (spec_from_args already
+ * defaults it to GET); passing a default here would overwrite it. */
+static mz_value *ex_request_async(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_start(args, "request_async", NULL, NULL, NULL);
+}
+
+/* download_async(spec, path): the path is required and must not be empty. */
+static mz_value *ex_download_async(const mz_value *args, size_t argc) {
+    const mz_value *path = arg_at(args, 1);
+    (void)argc;
+    if (!path || path->type != MZ_VALUE_STRING || path->as.s.len == 0)
+        return mz_value_error_new(
+            "download_async: expected a destination path");
+    return fut_start(args, "download_async", "GET", NULL, path->as.s.ptr);
+}
+
+static mz_value *ex_await(const mz_value *args, size_t argc) {
+    char errbuf[MZM_ERROR_CAP];
+    fut_slot *s;
+    const mz_value *tmo;
+    long timeout_ms = 0;
+    mz_value *out;
+    mz_future_state st;
+
+    (void)argc;
+    errbuf[0] = '\0';
+    tmo = arg_at(args, 1);
+    if (tmo && tmo->type == MZ_VALUE_INT && tmo->as.i > 0)
+        timeout_ms = (long)tmo->as.i;
+
+    s = fut_arg_slot(args, "await", errbuf, sizeof errbuf);
+    if (!s)
+        return mz_value_error_new(errbuf);
+    {
+        mz_future *f = s->f;
+        pthread_mutex_unlock(&g_slots_lock);
+        if (!f)
+            return mz_value_error_new("await: future has no engine object");
+        if (timeout_ms > 0 && mz_future_wait(f, timeout_ms) != 1) {
+            st = mz_future_state_of(f);
+            if (st == MZ_FUTURE_PENDING || st == MZ_FUTURE_RUNNING ||
+                st == MZ_FUTURE_CANCEL_REQUESTED) {
+                return fail_map_kind("await", "the wait timed out", "timeout");
+            }
+        }
+        out = fut_result_value("await", s);
+        if (!out)
+            out = fail_map_kind("await", "the future did not settle", "timeout");
+        return out;
+    }
+}
+
+static mz_value *ex_cancel(const mz_value *args, size_t argc) {
+    char errbuf[MZM_ERROR_CAP];
+    fut_slot *s;
+    int changed;
+
+    (void)argc;
+    errbuf[0] = '\0';
+    s = fut_arg_slot(args, "cancel", errbuf, sizeof errbuf);
+    if (!s)
+        return mz_value_error_new(errbuf);
+    {
+        mz_future *f = s->f;
+        pthread_mutex_unlock(&g_slots_lock);
+        if (!f)
+            return mz_value_error_new("cancel: future has no engine object");
+        changed = mz_future_cancel(f);
+        {
+            mz_value *result = ok_map(3);
+            if (!result || result->type == MZ_VALUE_ERROR) {
+                mz_value_free(result);
+                return mz_value_error_new("mz_http: out of memory");
+            }
+            PUT(result, "cancelled", mz_value_bool_new(changed ? 1 : 0));
+            PUT(result, "state", mz_value_string_new(state_name(
+                                     mz_future_state_of(f))));
+            return result;
+        }
+    }
+}
+
+static mz_value *ex_then(const mz_value *args, size_t argc) {
+    (void)args;
+    (void)argc;
+    return mz_value_error_new(
+        "then: not implemented yet (use await)");
+}
+
+static mz_value *ex_catch(const mz_value *args, size_t argc) {
+    (void)args;
+    (void)argc;
+    return mz_value_error_new(
+        "catch: not implemented yet (use await)");
+}
+
+/* release(handle) -> {ok:true}. Frees the slot (and its request copy) so the
+ * handle becomes stale; a second release reports an error rather than
+ * touching freed memory thanks to the generation counter. */
+static mz_value *ex_release(const mz_value *args, size_t argc) {
+    char errbuf[MZM_ERROR_CAP];
+    fut_slot *s;
+    mz_value *result;
+
+    (void)argc;
+    errbuf[0] = '\0';
+    s = fut_arg_slot(args, "release", errbuf, sizeof errbuf);
+    if (!s)
+        return mz_value_error_new(errbuf);
+    fut_slot_release_locked(s);
+    pthread_mutex_unlock(&g_slots_lock);
+
+    result = ok_map(2);
+    return result;
+}
+
+/* Combines futures: all/race/any/all_settled share this body. */
+static mz_value *fut_combine(const mz_value *args, int mode) {
+    const mz_value *list = arg_at(args, 0);
+    mz_future *kids[MZ_FUT_SLOTS];
+    size_t n = 0;
+    mz_future *combined;
+    fut_slot *slot;
+
+    if (!list || list->type != MZ_VALUE_ARRAY || list->as.a.count == 0)
+        return mz_value_error_new("expected a non-empty array of handles");
+    if (list->as.a.count > MZ_FUT_SLOTS)
+        return mz_value_error_new("too many futures in one combinator");
+
+    pthread_mutex_lock(&g_slots_lock);
+    for (size_t i = 0; i < list->as.a.count; i++) {
+        const mz_value *h = list->as.a.items[i];
+        unsigned long long handle;
+        size_t index;
+        fut_slot *s;
+        if (!h || h->type != MZ_VALUE_INT) {
+            pthread_mutex_unlock(&g_slots_lock);
+            return mz_value_error_new("the array must hold future handles");
+        }
+        handle = (unsigned long long)h->as.i;
+        index = (size_t)(handle >> 32);
+        if (index >= MZ_FUT_SLOTS || !g_slots[index].in_use ||
+            g_slots[index].serial != (handle & 0xFFFFFFFFull)) {
+            pthread_mutex_unlock(&g_slots_lock);
+            return mz_value_error_new("one of the handles is released or stale");
+        }
+        s = &g_slots[index];
+        if (!s->f) {
+            pthread_mutex_unlock(&g_slots_lock);
+            return mz_value_error_new("one of the futures has no engine object");
+        }
+        kids[n++] = s->f;
+    }
+    /* Take a reference per child so a concurrent release cannot free one
+     * mid-combine; the combinator itself does the same internally. */
+    for (size_t i = 0; i < n; i++)
+        mz_future_retain(kids[i]);
+    pthread_mutex_unlock(&g_slots_lock);
+
+    switch (mode) {
+    case 0: combined = mz_future_all(kids, n); break;
+    case 1: combined = mz_future_race(kids, n); break;
+    case 2: combined = mz_future_any(kids, n); break;
+    default: combined = mz_future_settled(kids, n); break;
+    }
+    for (size_t i = 0; i < n; i++)
+        mz_future_release(kids[i]);
+    if (!combined)
+        return mz_value_error_new("could not create the combinator future");
+
+    slot = fut_slot_claim();
+    if (!slot) {
+        mz_future_release(combined);
+        return mz_value_error_new(
+            "too many live futures; release finished ones");
+    }
+    fut_slot_publish(slot, combined, 0);
+    {
+        mz_value *result = ok_map(4);
+        if (!result || result->type == MZ_VALUE_ERROR) {
+            mz_value_free(result);
+            return mz_value_error_new("mz_http: out of memory");
+        }
+        PUT(result, "handle",
+            mz_value_int_new((long long)fut_handle_of(slot)));
+        PUT(result, "state", mz_value_string_new(state_name(
+                                 mz_future_state_of(combined))));
+        return result;
+    }
+}
+
+static mz_value *ex_all(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_combine(args, 0);
+}
+
+static mz_value *ex_race(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_combine(args, 1);
+}
+
+static mz_value *ex_any(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_combine(args, 2);
+}
+
+static mz_value *ex_all_settled(const mz_value *args, size_t argc) {
+    (void)argc;
+    return fut_combine(args, 3);
+}
+
 static const mz_export k_exports[] = {
     { "version", 0, ex_version },
     { "get_json", 1, ex_get_json },
@@ -1253,6 +1867,23 @@ static const mz_export k_exports[] = {
     { "patch_json", 2, ex_patch_json },
     { "delete", 1, ex_delete },
     { "request_raw", 1, ex_request_raw },
+    /* futures: every call returns a handle; await/release free it */
+    { "get_async", 1, ex_get_async },
+    { "post_async", 1, ex_post_async },
+    { "put_async", 1, ex_put_async },
+    { "patch_async", 1, ex_patch_async },
+    { "delete_async", 1, ex_delete_async },
+    { "request_async", 1, ex_request_async },
+    { "download_async", 2, ex_download_async },
+    { "await", 1, ex_await },
+    { "then", 2, ex_then },
+    { "catch", 2, ex_catch },
+    { "cancel", 1, ex_cancel },
+    { "release", 1, ex_release },
+    { "all", 1, ex_all },
+    { "race", 1, ex_race },
+    { "any", 1, ex_any },
+    { "all_settled", 1, ex_all_settled },
 };
 
 const mz_module_desc *mz_module_init(void) {
@@ -1273,4 +1904,15 @@ const mz_module_desc *mz_module_init2(const mz_host_api *host) {
 
 unsigned mz_module_capabilities(void) { return 0; }
 
-void mz_module_shutdown(void) {}
+/* Frees every live slot, then stops the engine. Without this, a module that
+ * is unloaded with outstanding futures would leave their slots allocated and
+ * the engine threads running in a library about to be unmapped. */
+void mz_module_shutdown(void) {
+    pthread_mutex_lock(&g_slots_lock);
+    for (size_t i = 0; i < MZ_FUT_SLOTS; i++) {
+        if (g_slots[i].in_use)
+            fut_slot_release_locked(&g_slots[i]);
+    }
+    pthread_mutex_unlock(&g_slots_lock);
+    mz_future_shutdown();
+}
