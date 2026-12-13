@@ -149,6 +149,7 @@ typedef struct {
     char *user_agent;                       /* malloc'd, may be NULL */
     char *username;                         /* malloc'd, may be NULL */
     char *password;                         /* malloc'd, may be NULL */
+    char *ca_info;                          /* malloc'd, may be NULL */
     long connect_timeout_ms;
     long max_redirects;
     int has_connect_timeout;
@@ -158,6 +159,7 @@ typedef struct {
     int want_headers;
     int raw;                                /* return {body, headers, ...}    */
     char *download_path;                    /* *_async download destination   */
+    mz_http_version http_version;           /* from "http_version"            */
     long retries;                           /* extra attempts; 0 = none       */
     long retry_delay_ms;                    /* base backoff; 0 = engine default */
     int has_retries, has_retry_delay;
@@ -173,6 +175,7 @@ static void spec_free(request_spec *spec) {
     free(spec->user_agent);
     free(spec->username);
     free(spec->password);
+    free(spec->ca_info);
     free(spec->download_path);
     memset(spec, 0, sizeof *spec);
 }
@@ -392,6 +395,7 @@ static int spec_from_args(const mz_value *args, spec_ctx *ctx, request_spec *spe
             {"user_agent", offsetof(request_spec, user_agent)},
             {"username", offsetof(request_spec, username)},
             {"password", offsetof(request_spec, password)},
+            {"ca_info", offsetof(request_spec, ca_info)},
         };
         for (size_t i = 0; i < sizeof string_opts / sizeof string_opts[0]; i++) {
             char **slot = (char **)((char *)spec + string_opts[i].off);
@@ -462,6 +466,30 @@ static int spec_from_args(const mz_value *args, spec_ctx *ctx, request_spec *spe
             }
             *slot = value->as.i > 2147483647LL ? 2147483647L : (long)value->as.i;
             *has = 1;
+        }
+    }
+
+    /* ---- HTTP version preference ---- */
+    value = map_get(spec_map, "http_version");
+    if (value && value->type != MZ_VALUE_NULL) {
+        const char *v;
+        if (value->type != MZ_VALUE_STRING) {
+            spec_fail(ctx, "'http_version' must be a string");
+            return -1;
+        }
+        v = value->as.s.ptr;
+        if (strcmp(v, "auto") == 0)
+            spec->http_version = MZ_HTTP_VERSION_AUTO;
+        else if (strcmp(v, "1.1") == 0 || strcmp(v, "http1.1") == 0)
+            spec->http_version = MZ_HTTP_VERSION_1_1;
+        else if (strcmp(v, "2") == 0 || strcmp(v, "h2") == 0)
+            spec->http_version = MZ_HTTP_VERSION_2_TLS;
+        else if (strcmp(v, "2-prior-knowledge") == 0 || strcmp(v, "h2c") == 0)
+            spec->http_version = MZ_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
+        else {
+            spec_fail(ctx, "'http_version' must be one of auto, 1.1, 2, "
+                           "2-prior-knowledge");
+            return -1;
         }
     }
 
@@ -541,12 +569,14 @@ static mz_value *send_request(request_spec *spec, const char *who,
     req.timeout_ms = spec->has_timeout ? spec->timeout_ms : 0;
     req.connect_timeout_ms = spec->has_connect_timeout ? spec->connect_timeout_ms : 0;
     req.user_agent = ua;
+    req.ca_info = spec->ca_info;
     req.username = spec->username;
     req.password = spec->password;
     req.follow_redirects = spec->follow_redirects;
     req.max_redirects = spec->has_max_redirects ? spec->max_redirects : 0;
     req.verify_tls = spec->verify_tls;
     req.want_headers = 1;
+    req.http_version = spec->http_version;
 
     if (mz_http_perform(&req, res) != 0) {
         char cause[MZM_ERROR_CAP];
@@ -1276,7 +1306,7 @@ typedef struct {
     mz_future *f;              /* owned reference (NULL for combinator slots) */
     mz_http_request *req;      /* owned deep copy; freed on release */
     char *method, *url, *body, *content_type, *user_agent;
-    char *username, *password, *download_path;
+    char *username, *password, *download_path, *ca_info;
     mz_http_header *headers;
     size_t header_count;
     int is_download;
@@ -1310,6 +1340,8 @@ static void fut_slot_clear_request(fut_slot *s) {
     free(s->username); s->username = NULL;
     free(s->password);
     s->password = NULL;
+    free(s->ca_info);
+    s->ca_info = NULL;
     free(s->download_path); s->download_path = NULL;
     for (size_t i = 0; i < s->header_count; i++) {
         free((void *)s->headers[i].key);
@@ -1418,6 +1450,7 @@ static int fut_slot_fill(fut_slot *s, const request_spec *spec,
     }
     s->content_type = ctype ? strdup(ctype) : NULL;
     s->user_agent = spec->user_agent ? strdup(spec->user_agent) : NULL;
+    s->ca_info = spec->ca_info ? strdup(spec->ca_info) : NULL;
     s->username = spec->username ? strdup(spec->username) : NULL;
     s->password = spec->password ? strdup(spec->password) : NULL;
     if (spec->header_count) {
@@ -1456,10 +1489,12 @@ static int fut_slot_fill(fut_slot *s, const request_spec *spec,
     req->user_agent = s->user_agent;
     req->username = s->username;
     req->password = s->password;
+    req->ca_info = s->ca_info;
     req->follow_redirects = spec->follow_redirects;
     req->max_redirects = spec->has_max_redirects ? spec->max_redirects : 0;
     req->verify_tls = spec->verify_tls;
     req->want_headers = 1;
+    req->http_version = spec->http_version;
     s->req = req;
     return 0;
 }

@@ -63,6 +63,10 @@ typedef size_t (*curl_write_cb)(char *ptr, size_t size, size_t nmemb,
 #define MZ_CURLOPT_HEADERDATA 10029
 #define MZ_CURLOPT_SSL_VERIFYPEER 64
 #define MZ_CURLOPT_SSL_VERIFYHOST 81
+/* CURLOPT_CAINFO / CURLOPT_CAPATH (curl.h CINIT macros, verified with a
+ * compiled _Static_assert against the 7.88.1 headers: 10065 and 10097). */
+#define MZ_CURLOPT_CAINFO 10065
+#define MZ_CURLOPT_CAPATH 10097
 #define MZ_CURLOPT_MAXREDIRS 68
 #define MZ_CURLOPT_HTTPAUTH 107
 #define MZ_CURLOPT_USERNAME 10173
@@ -70,6 +74,10 @@ typedef size_t (*curl_write_cb)(char *ptr, size_t size, size_t nmemb,
 #define MZ_CURLOPT_HTTP_VERSION 84
 #define MZ_CURLOPT_POSTREDIR 161
 #define MZ_CURL_HTTP_VERSION_1_1 2L
+/* CURL_HTTP_VERSION_2TLS / _2_PRIOR_KNOWLEDGE (curl.h enum, verified with a
+ * compiled probe against the 7.88.1 headers: 4 and 5). */
+#define MZ_CURL_HTTP_VERSION_2TLS 4L
+#define MZ_CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE 5L
 #define MZ_CURL_REDIR_POST_ALL 7L
 /* CURLAUTH_BASIC (curl.h: 1). Asking for a *set* of schemes (e.g. adding
  * CURLAUTH_BEARER) makes libcurl wait for a 401 challenge before sending
@@ -438,6 +446,23 @@ static const char *apply_options(CURL *easy, const mz_http_request *req,
                                                 : "mz_http/2.1.0 (MZX module)");
     TRY(MZ_CURLOPT_NOSIGNAL, 1L);
     TRY(MZ_CURLOPT_ACCEPT_ENCODING, "");
+    switch (req->http_version) {
+    case MZ_HTTP_VERSION_1_1:
+        TRY(MZ_CURLOPT_HTTP_VERSION, (long)MZ_CURL_HTTP_VERSION_1_1);
+        break;
+    case MZ_HTTP_VERSION_2_TLS:
+        TRY(MZ_CURLOPT_HTTP_VERSION, (long)MZ_CURL_HTTP_VERSION_2TLS);
+        break;
+    case MZ_HTTP_VERSION_2_PRIOR_KNOWLEDGE:
+        TRY(MZ_CURLOPT_HTTP_VERSION,
+            (long)MZ_CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE);
+        break;
+    case MZ_HTTP_VERSION_AUTO:
+    default:
+        /* Leave libcurl's default in place: it upgrades to h2 over TLS via
+         * ALPN and keeps cleartext on 1.1, which is the only safe default. */
+        break;
+    }
     TRY(MZ_CURLOPT_ERRORBUFFER, curl_errbuf);
     TRY(MZ_CURLOPT_WRITEFUNCTION, write_cb);
     TRY(MZ_CURLOPT_WRITEDATA, wr_ctx);
@@ -445,6 +470,8 @@ static const char *apply_options(CURL *easy, const mz_http_request *req,
     if (req->verify_tls) {
         TRY(MZ_CURLOPT_SSL_VERIFYPEER, 1L);
         TRY(MZ_CURLOPT_SSL_VERIFYHOST, 2L);
+        if (req->ca_info && req->ca_info[0])
+            TRY(MZ_CURLOPT_CAINFO, req->ca_info);
     } else {
         TRY(MZ_CURLOPT_SSL_VERIFYPEER, 0L);
         TRY(MZ_CURLOPT_SSL_VERIFYHOST, 0L);

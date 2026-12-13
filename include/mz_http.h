@@ -91,6 +91,25 @@ typedef struct {
     char *final_url;                  /* URL after redirects, or NULL     */
 } mz_http_result;
 
+/*
+ * Which HTTP version a request prefers.
+ *
+ * AUTO is the default and is what almost every caller wants: libcurl
+ * negotiates HTTP/2 via ALPN on TLS and stays on HTTP/1.1 for cleartext
+ * origins, which is the only safe choice there (h2c needs an upgrade dance or
+ * out-of-band knowledge).
+ *
+ * H2_PRIOR_KNOWLEDGE forces cleartext HTTP/2. Only set it for a server that
+ * speaks h2c directly: against an HTTP/1.1 server the request fails, because
+ * there is no downgrade once the connection preface is sent.
+ */
+typedef enum {
+    MZ_HTTP_VERSION_AUTO = 0,        /* negotiate: h2 over TLS, 1.1 cleartext */
+    MZ_HTTP_VERSION_1_1,             /* force HTTP/1.1                        */
+    MZ_HTTP_VERSION_2_TLS,           /* HTTP/2 over TLS, 1.1 over cleartext   */
+    MZ_HTTP_VERSION_2_PRIOR_KNOWLEDGE /* cleartext HTTP/2, no negotiation      */
+} mz_http_version;
+
 /* One request. Zero-initialise it and fill what differs from the defaults;
  * mz_http_perform follows this struct so adding a field never breaks the
  * transport signature. */
@@ -110,7 +129,14 @@ typedef struct {
     int follow_redirects;             /* 1 = follow (default when zero-init?) */
     long max_redirects;               /* 0 = MZ_HTTP_MAX_REDIRECTS        */
     int verify_tls;                   /* 0 = skip verification (opt-in, insecure) */
+    /* Path to a PEM CA bundle (may be NULL). Lets callers trust a private CA
+     * (local TLS test servers, internal services) without touching the
+     * system trust store; meaningful only while verify_tls is on. */
+    const char *ca_info;
     int want_headers;                 /* 1 = collect response headers     */
+    /* HTTP version preference, from mz_http_version. MZ_HTTP_VERSION_AUTO (the
+     * zero value) negotiates: HTTP/2 over TLS, HTTP/1.1 over cleartext. */
+    mz_http_version http_version;
 } mz_http_request;
 
 /* ------------------------------------------------------------------ */
