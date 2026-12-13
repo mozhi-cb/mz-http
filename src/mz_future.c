@@ -1796,16 +1796,29 @@ void mz_future_shutdown(void) {
     atomic_store(&g_shutting_down, 1);
     pthread_mutex_unlock(&g_init_lock);
 
-    /* Cancel everything still queued so the I/O thread can drain. */
+    /* Cancel everything still queued so the I/O thread can drain.
+     *
+     * The registry only lends the pointer, so a reference is taken for every
+     * entry before the loop starts: without it another thread can drop the
+     * last reference and destroy a future mid-cancel, which the shutdown
+     * tests hit as a use-after-free under TSan. */
     {
-        mz_future *snapshot[MZ_FUTURE_MAX_LIVE];
+        mz_future *held[MZ_FUTURE_MAX_LIVE];
         size_t n = 0;
         pthread_mutex_lock(&g_registry_lock);
-        for (size_t i = 0; i < g_live_count && n < MZ_FUTURE_MAX_LIVE; i++)
-            snapshot[n++] = g_live[i];
+        for (size_t i = 0; i < g_live_count && n < MZ_FUTURE_MAX_LIVE; i++) {
+            mz_future_retain(g_live[i]);
+            held[n++] = g_live[i];
+        }
         pthread_mutex_unlock(&g_registry_lock);
+
         for (size_t i = 0; i < n; i++)
-            mz_future_cancel(snapshot[i]);
+            mz_future_cancel(held[i]);
+        /* Each release can run future_destroy, which calls registry_remove
+         * and re-locks the registry; that is safe because the lock is not
+         * held here. */
+        for (size_t i = 0; i < n; i++)
+            mz_future_release(held[i]);
     }
 
     pthread_mutex_lock(&g_io_lock);
