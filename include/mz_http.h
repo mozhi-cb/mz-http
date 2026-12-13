@@ -41,23 +41,6 @@
 /* Redirects followed per request. */
 #define MZ_HTTP_MAX_REDIRECTS 10
 
-/* Result classes for one request. */
-typedef enum {
-    MZ_HTTP_OK = 0,          /* transport succeeded and a status was read */
-    MZ_HTTP_ERR_INVALID,     /* invalid argument */
-    MZ_HTTP_ERR_URL,         /* URL rejected before any network I/O */
-    MZ_HTTP_ERR_TRANSPORT,   /* DNS/TCP/TLS/timeout/aborted transfer */
-    MZ_HTTP_ERR_MEMORY       /* allocation failure */
-} mz_http_code;
-
-typedef struct {
-    mz_http_code code;                /* result class                     */
-    long status;                      /* HTTP status, 0 when none arrived */
-    char error[MZ_HTTP_ERROR_CAP];    /* cause when code != MZ_HTTP_OK    */
-    char *body;                       /* NUL-terminated response body     */
-    size_t body_len;                  /* body length in bytes             */
-} mz_http_result;
-
 /* One caller-owned header pair (keys and values are NUL-terminated). */
 typedef struct {
     const char *key;
@@ -69,6 +52,66 @@ typedef struct {
     char *key;
     char *value;
 } mz_http_header_out;
+
+/* Result classes for one request. */
+typedef enum {
+    MZ_HTTP_OK = 0,          /* transport succeeded and a status was read */
+    MZ_HTTP_ERR_INVALID,     /* invalid argument */
+    MZ_HTTP_ERR_URL,         /* URL rejected before any network I/O */
+    MZ_HTTP_ERR_TRANSPORT,   /* DNS/TCP/TLS/timeout/aborted transfer */
+    MZ_HTTP_ERR_MEMORY       /* allocation failure */
+} mz_http_code;
+
+/* Failure classes finer than mz_http_code, for callers that must tell a
+ * transport failure apart from a parse failure. MZ_HTTP_KIND_OK is the only
+ * value stored when a response arrived and was read successfully. */
+typedef enum {
+    MZ_HTTP_KIND_OK = 0,
+    MZ_HTTP_KIND_INVALID,     /* bad argument: never left the process */
+    MZ_HTTP_KIND_URL,         /* URL rejected before any network I/O */
+    MZ_HTTP_KIND_DNS,         /* name resolution failed */
+    MZ_HTTP_KIND_CONNECT,     /* TCP connect failed or timed out */
+    MZ_HTTP_KIND_TLS,         /* handshake or certificate verification */
+    MZ_HTTP_KIND_TIMEOUT,     /* transfer exceeded the caller's timeout */
+    MZ_HTTP_KIND_TRANSPORT,   /* other network failure / aborted transfer */
+    MZ_HTTP_KIND_LIMIT,       /* body exceeded a documented cap */
+    MZ_HTTP_KIND_MEMORY       /* allocation failure */
+} mz_http_kind;
+
+typedef struct {
+    mz_http_code code;                /* result class                     */
+    mz_http_kind kind;                /* failure class detail             */
+    long status;                      /* HTTP status, 0 when none arrived */
+    char error[MZ_HTTP_ERROR_CAP];    /* cause when code != MZ_HTTP_OK    */
+    char *body;                       /* NUL-terminated response body     */
+    size_t body_len;                  /* body length in bytes             */
+    mz_http_header_out *headers;      /* response headers, lowercased     */
+    size_t header_count;
+    char *content_type;               /* Content-Type, or NULL            */
+    char *final_url;                  /* URL after redirects, or NULL     */
+} mz_http_result;
+
+/* One request. Zero-initialise it and fill what differs from the defaults;
+ * mz_http_perform follows this struct so adding a field never breaks the
+ * transport signature. */
+typedef struct {
+    const char *method;               /* "GET", "POST", ... or a custom token */
+    const char *url;
+    const char *body;                 /* may be NULL                      */
+    size_t body_len;
+    const char *content_type;         /* may be NULL                      */
+    const mz_http_header *headers;    /* extra request headers, may be NULL */
+    size_t header_count;
+    long timeout_ms;                  /* 0 = no overall timeout (connect-only) */
+    long connect_timeout_ms;          /* 0 = 15 s default                 */
+    const char *user_agent;           /* may be NULL                      */
+    const char *username;             /* may be NULL                      */
+    const char *password;             /* may be NULL                      */
+    int follow_redirects;             /* 1 = follow (default when zero-init?) */
+    long max_redirects;               /* 0 = MZ_HTTP_MAX_REDIRECTS        */
+    int verify_tls;                   /* 0 = skip verification (opt-in, insecure) */
+    int want_headers;                 /* 1 = collect response headers     */
+} mz_http_request;
 
 /* ------------------------------------------------------------------ */
 /* Validation helpers (no network, no allocation on the failure path)  */
@@ -101,19 +144,18 @@ void mz_http_headers_free(mz_http_header_out *headers, size_t count);
 /* Transport                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Performs one HTTP request with redirects (max 10), TLS verification on,
- * HTTP/HTTPS only, and `body` sent for POST (body_len may be 0). A positive
- * timeout_ms bounds the whole transfer; otherwise only the connect phase is
- * bounded (15 s). `content_type` may be NULL. `user_agent` may be NULL.
+/* Performs one request described by `req`. Policy: http/https only, TLS
+ * verification on unless req->verify_tls is explicitly 0, redirects followed
+ * only when req->follow_redirects is non-zero (capped by req->max_redirects).
  * Returns 0 when a response arrived and fills res (call
- * mz_http_result_free); -1 on a rejected URL or transport/allocation
- * failure, also described in res. */
-int mz_http_perform(const char *method, const char *url,
-                    const char *body, size_t body_len,
-                    const char *content_type, long timeout_ms,
-                    const char *user_agent, mz_http_result *res);
+ * mz_http_result_free); -1 on a rejected URL or transport/allocation failure,
+ * also described in res, with res->kind saying which class failed. */
+int mz_http_perform(const mz_http_request *req, mz_http_result *res);
 
-/* Releases the body of a result and zeroes it. */
+/* Stable machine-readable name for a failure class ("dns", "timeout", ...). */
+const char *mz_http_kind_str(mz_http_kind kind);
+
+/* Releases the body, headers and derived strings of a result and zeroes it. */
 void mz_http_result_free(mz_http_result *res);
 
 /* ------------------------------------------------------------------ */

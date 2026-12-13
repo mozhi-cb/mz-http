@@ -40,7 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MZM_VERSION "1.1.0"
+#define MZM_VERSION "2.0.0"
 #define MZM_ERROR_CAP 512
 
 /* ------------------------------------------------------------------ */
@@ -91,8 +91,7 @@ static mz_value *ok_map(size_t reserved) {
 
 /* {ok:false, error:"<who>: <cause>"}[, status] — the source package's shape.
  * A cause that already names the export is not double-prefixed. */
-static mz_value *fail_map(const char *who, const char *cause, int has_status,
-                          long status) {
+static mz_value *fail_map_kind(const char *who, const char *cause, const char *kind) {
     char msg[MZM_ERROR_CAP];
     const char *text = cause ? cause : "unexpected failure";
     size_t n = strlen(who);
@@ -103,13 +102,28 @@ static mz_value *fail_map(const char *who, const char *cause, int has_status,
     else
         snprintf(msg, sizeof msg, "%s: %s", who, text);
 
-    result = mz_value_map_new(has_status ? 4 : 3);
+    result = mz_value_map_new(kind ? 4 : 3);
     if (!result)
         return mz_value_error_new("mz_http: out of memory");
     PUT(result, "ok", mz_value_bool_new(0));
     PUT(result, "error", mz_value_string_new(msg));
-    if (has_status)
+    if (kind)
+        PUT(result, "kind", mz_value_string_new(kind));
+    return result;
+}
+
+/* Failure with an HTTP status attached (the response arrived, but it was not
+ * what the caller asked for). Keeping the status is what lets a caller tell
+ * an HTTP 404 apart from a DNS failure. */
+static mz_value *fail_map(const char *who, const char *cause, int has_status,
+                          long status) {
+    mz_value *result = fail_map_kind(who, cause, NULL);
+    if (!result || result->type == MZ_VALUE_ERROR)
+        return result;
+    if (has_status) {
         PUT(result, "status", mz_value_int_new((long long)status));
+        PUT(result, "kind", mz_value_string_new("http"));
+    }
     return result;
 }
 
@@ -129,6 +143,18 @@ typedef struct {
     size_t body_len;
     long timeout_ms;
     int has_timeout;
+    /* v2 options */
+    char *user_agent;                       /* malloc'd, may be NULL */
+    char *username;                         /* malloc'd, may be NULL */
+    char *password;                         /* malloc'd, may be NULL */
+    long connect_timeout_ms;
+    long max_redirects;
+    int has_connect_timeout;
+    int has_max_redirects;
+    int follow_redirects;                   /* 1 unless follow_redirects=false */
+    int verify_tls;                         /* 1 unless verify_tls=false      */
+    int want_headers;
+    int raw;                                /* return {body, headers, ...}    */
 } request_spec;
 
 static void spec_free(request_spec *spec) {
@@ -138,6 +164,9 @@ static void spec_free(request_spec *spec) {
     }
     free(spec->url);
     free(spec->body);
+    free(spec->user_agent);
+    free(spec->username);
+    free(spec->password);
     memset(spec, 0, sizeof *spec);
 }
 
@@ -258,6 +287,10 @@ static int spec_from_args(const mz_value *args, spec_ctx *ctx, request_spec *spe
     const mz_value *value;
 
     memset(spec, 0, sizeof *spec);
+    /* Documented defaults: redirects followed, TLS verified. A spec may opt
+     * out explicitly, but never by omission. */
+    spec->follow_redirects = 1;
+    spec->verify_tls = 1;
     if (!spec_map) {
         spec_fail(ctx, "expected a request spec map");
         return -1;
@@ -343,6 +376,115 @@ static int spec_from_args(const mz_value *args, spec_ctx *ctx, request_spec *spe
         spec->has_timeout = 1;
     }
 
+    /* ---- string options copied into the spec ---- */
+    {
+        static const struct {
+            const char *key;
+            size_t off;
+        } string_opts[] = {
+            {"user_agent", offsetof(request_spec, user_agent)},
+            {"username", offsetof(request_spec, username)},
+            {"password", offsetof(request_spec, password)},
+        };
+        for (size_t i = 0; i < sizeof string_opts / sizeof string_opts[0]; i++) {
+            char **slot = (char **)((char *)spec + string_opts[i].off);
+            value = map_get(spec_map, string_opts[i].key);
+            if (!value || value->type == MZ_VALUE_NULL)
+                continue;
+            if (value->type != MZ_VALUE_STRING) {
+                spec_fail(ctx, "'%s' must be a string", string_opts[i].key);
+                return -1;
+            }
+            free(*slot);
+            *slot = strdup(value->as.s.ptr);
+            if (!*slot) {
+                spec_fail(ctx, "out of memory");
+                return -1;
+            }
+        }
+    }
+
+    /* ---- boolean options: absent keeps the default ---- */
+    {
+        static const struct {
+            const char *key;
+            size_t off;
+        } bool_opts[] = {
+            {"follow_redirects", offsetof(request_spec, follow_redirects)},
+            {"verify_tls", offsetof(request_spec, verify_tls)},
+            {"raw", offsetof(request_spec, raw)},
+        };
+        for (size_t i = 0; i < sizeof bool_opts / sizeof bool_opts[0]; i++) {
+            int *slot = (int *)((char *)spec + bool_opts[i].off);
+            value = map_get(spec_map, bool_opts[i].key);
+            if (!value || value->type == MZ_VALUE_NULL)
+                continue;
+            if (value->type != MZ_VALUE_BOOL) {
+                spec_fail(ctx, "'%s' must be true or false", bool_opts[i].key);
+                return -1;
+            }
+            *slot = value->as.b ? 1 : 0;
+        }
+    }
+
+    /* ---- positive-int options ---- */
+    {
+        static const struct {
+            const char *key;
+            size_t off;
+            size_t has_off;
+        } int_opts[] = {
+            {"connect_timeout", offsetof(request_spec, connect_timeout_ms),
+             offsetof(request_spec, has_connect_timeout)},
+            {"max_redirects", offsetof(request_spec, max_redirects),
+             offsetof(request_spec, has_max_redirects)},
+        };
+        for (size_t i = 0; i < sizeof int_opts / sizeof int_opts[0]; i++) {
+            long *slot = (long *)((char *)spec + int_opts[i].off);
+            int *has = (int *)((char *)spec + int_opts[i].has_off);
+            value = map_get(spec_map, int_opts[i].key);
+            if (!value || value->type == MZ_VALUE_NULL)
+                continue;
+            if (value->type != MZ_VALUE_INT || value->as.i < 1) {
+                spec_fail(ctx, "'%s' must be a positive int", int_opts[i].key);
+                return -1;
+            }
+            *slot = value->as.i > 2147483647LL ? 2147483647L : (long)value->as.i;
+            *has = 1;
+        }
+    }
+
+    /* ---- auth may also arrive as a {"username","password"} map ---- */
+    value = map_get(spec_map, "auth");
+    if (value && value->type != MZ_VALUE_NULL) {
+        const mz_value *u;
+        const mz_value *pw = NULL;
+        if (value->type != MZ_VALUE_MAP) {
+            spec_fail(ctx, "'auth' must be a map with username and password");
+            return -1;
+        }
+        u = map_get(value, "username");
+        pw = map_get(value, "password");
+        if (!u || u->type != MZ_VALUE_STRING) {
+            spec_fail(ctx, "'auth.username' must be a string");
+            return -1;
+        }
+        if (pw && pw->type != MZ_VALUE_NULL && pw->type != MZ_VALUE_STRING) {
+            spec_fail(ctx, "'auth.password' must be a string");
+            return -1;
+        }
+        free(spec->username);
+        free(spec->password);
+        spec->username = strdup(u->as.s.ptr);
+        spec->password = (pw && pw->type == MZ_VALUE_STRING)
+                             ? strdup(pw->as.s.ptr)
+                             : strdup("");
+        if (!spec->username || !spec->password) {
+            spec_fail(ctx, "out of memory");
+            return -1;
+        }
+    }
+
     if (extra_headers_arg) {
         const mz_value *extra = arg_at(args, 1);
         if (spec_merge_headers(spec, extra, ctx) != 0)
@@ -362,21 +504,109 @@ static mz_value *send_request(request_spec *spec, const char *who,
                               const char *default_content_type,
                               mz_http_result *res) {
     const char *ctype = spec_header(spec, "content-type");
-    const char *ua = spec_header(spec, "user-agent");
-    const char *body = spec->body;
-    size_t body_len = spec->body_len;
+    const char *ua = spec->user_agent ? spec->user_agent
+                                      : spec_header(spec, "user-agent");
+    mz_http_request req;
+    mz_http_header hdrs[MZ_HTTP_MAX_HEADERS];
+    size_t hcount = 0;
 
     if (!ctype)
         ctype = default_content_type;
-    if (mz_http_perform(spec->method, spec->url, body, body_len, ctype,
-                        spec->has_timeout ? spec->timeout_ms : 0, ua,
-                        res) != 0) {
+
+    for (size_t i = 0; i < spec->header_count; i++) {
+        hdrs[hcount].key = spec->keys[i];
+        hdrs[hcount].value = spec->values[i];
+        hcount++;
+    }
+
+    memset(&req, 0, sizeof req);
+    req.method = spec->method;
+    req.url = spec->url;
+    req.body = spec->body;
+    req.body_len = spec->body_len;
+    req.content_type = ctype;
+    req.headers = hcount ? hdrs : NULL;
+    req.header_count = hcount;
+    req.timeout_ms = spec->has_timeout ? spec->timeout_ms : 0;
+    req.connect_timeout_ms = spec->has_connect_timeout ? spec->connect_timeout_ms : 0;
+    req.user_agent = ua;
+    req.username = spec->username;
+    req.password = spec->password;
+    req.follow_redirects = spec->follow_redirects;
+    req.max_redirects = spec->has_max_redirects ? spec->max_redirects : 0;
+    req.verify_tls = spec->verify_tls;
+    req.want_headers = 1;
+
+    if (mz_http_perform(&req, res) != 0) {
         char cause[MZM_ERROR_CAP];
+        /* A transport failure is never reported as an HTTP status: the
+         * kind says what actually failed (dns, connect, tls, timeout). */
         snprintf(cause, sizeof cause, "request failed: %s",
                  res->error[0] ? res->error : "unknown transport error");
-        return fail_map(who, cause, 0, 0);
+        return fail_map_kind(who, cause, mz_http_kind_str(res->kind));
     }
     return NULL;
+}
+
+/* True when `map` already holds `key`. */
+static int map_key_present(const mz_value *map, const char *key) {
+    if (!map || map->type != MZ_VALUE_MAP)
+        return 0;
+    for (size_t i = 0; i < map->as.m.count; i++) {
+        if (map->as.m.keys[i] && strcmp(map->as.m.keys[i], key) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Copies one response header value by (lowercased) name; NULL when absent. */
+static char *result_header(const mz_http_result *res, const char *name) {
+    for (size_t i = 0; i < res->header_count; i++) {
+        if (strcmp(res->headers[i].key, name) == 0)
+            return res->headers[i].value;
+    }
+    return NULL;
+}
+
+/* {ok, status, headers, body, content_type, final_url}: the full response,
+ * with the body as a string so binary-safe callers get the bytes verbatim. */
+static mz_value *raw_result(const char *who, const mz_http_result *res) {
+    mz_value *result = mz_value_map_new(6);
+    mz_value *hdrs;
+    char *ctype;
+
+    if (!result)
+        return mz_value_error_new("mz_http: out of memory");
+    PUT(result, "ok", mz_value_bool_new(1));
+    PUT(result, "status", mz_value_int_new(res->status));
+
+    hdrs = mz_value_map_new(res->header_count);
+    if (hdrs) {
+        for (size_t i = 0; i < res->header_count; i++) {
+            mz_value *v;
+            /* A repeated header name (Set-Cookie) keeps its first value:
+             * mz_value_map_set takes ownership of `v` whether it stores it
+             * or rejects a duplicate, so a rejected value must NOT be
+             * retried or freed again. */
+            if (map_key_present(hdrs, res->headers[i].key))
+                continue;
+            v = mz_value_string_new(res->headers[i].value);
+            if (v && mz_value_map_set(hdrs, res->headers[i].key, v) != 0)
+                continue;
+        }
+        PUT(result, "headers", hdrs);
+    }
+    PUT(result, "body", mz_value_string_len_new(
+                             res->body ? res->body : "", res->body_len));
+
+    ctype = result_header(res, "content-type");
+    PUT(result, "content_type",
+        ctype ? mz_value_string_new(ctype) : mz_value_null_new());
+
+    PUT(result, "final_url", mz_value_string_new(res->final_url ? res->final_url
+                                                                : ""));
+    (void)who;
+    return result;
 }
 
 /* {ok:true, status, value}: parses a 2xx JSON body. An empty body yields
@@ -854,6 +1084,153 @@ static mz_value *ex_describe_response(const mz_value *args, size_t argc) {
     return result ? result : mz_value_error_new("mz_http: out of memory");
 }
 
+
+/* ------------------------------------------------------------------ */
+/* v2 client exports: put_json, patch_json, delete, request_raw        */
+/* ------------------------------------------------------------------ */
+
+/* Shared implementation of post_json/put_json/patch_json:
+ *   NAME(url_or_spec, data_map) -> {ok, status, value} | failure
+ * The data map is serialized with the strict writer and sent as JSON. */
+static mz_value *body_method(const char *who, const char *verb,
+                             const mz_value *args, size_t argc,
+                             int empty_is_null) {
+    request_spec spec;
+    mz_http_result res;
+    spec_ctx ctx = {who, NULL, 0};
+    const mz_value *data = arg_at(args, 1);
+    char *json = NULL;
+    size_t json_len = 0;
+    char err[MZ_HTTP_ERROR_CAP];
+    mz_value *failure;
+    mz_value *result;
+
+    ctx.err = err;
+    ctx.errcap = sizeof err;
+    if (argc < 1)
+        return fail_map(who, "url must be a string", 0, 0);
+    /* The second argument is the JSON body: a map, or null for no body. */
+    if (data && data->type != MZ_VALUE_MAP && data->type != MZ_VALUE_NULL)
+        return fail_map(who, "data must be a map", 0, 0);
+
+    memset(&res, 0, sizeof res);
+    if (spec_from_args(args, &ctx, &spec, 0) != 0) {
+        result = fail_map(who, ctx.err, 0, 0);
+        spec_free(&spec);
+        return result;
+    }
+    /* An explicit method in the spec wins; otherwise use the verb. */
+    if (spec.method[0] == '\0' || strcmp(spec.method, "GET") == 0)
+        snprintf(spec.method, sizeof spec.method, "%s", verb);
+
+    if (data && data->type == MZ_VALUE_MAP) {
+        if (mz_http_json_serialize(data, &json, &json_len, err, sizeof err) != 0) {
+            char cause[MZM_ERROR_CAP];
+            snprintf(cause, sizeof cause, "data cannot be serialized: %s", err);
+            result = fail_map(who, cause, 0, 0);
+            spec_free(&spec);
+            return result;
+        }
+        free(spec.body);
+        spec.body = json;
+        spec.body_len = json_len;
+    }
+
+    failure = send_request(&spec, who, "application/json", &res);
+    spec_free(&spec);
+    if (failure) {
+        mz_http_result_free(&res);
+        return failure;
+    }
+    if (!status_is_2xx(res.status)) {
+        long status = res.status;
+        mz_http_result_free(&res);
+        return status_failure(who, status);
+    }
+    result = json_result(who, &res, empty_is_null);
+    mz_http_result_free(&res);
+    return result;
+}
+
+static mz_value *ex_put_json(const mz_value *args, size_t argc) {
+    return body_method("put_json", "PUT", args, argc, 1);
+}
+
+static mz_value *ex_patch_json(const mz_value *args, size_t argc) {
+    return body_method("patch_json", "PATCH", args, argc, 1);
+}
+
+/* delete(url_or_spec) -> {ok, status, value} | failure */
+static mz_value *ex_delete(const mz_value *args, size_t argc) {
+    request_spec spec;
+    mz_http_result res;
+    spec_ctx ctx = {"delete", NULL, 0};
+    char err[MZ_HTTP_ERROR_CAP];
+    mz_value *failure;
+    mz_value *result;
+
+    ctx.err = err;
+    ctx.errcap = sizeof err;
+    if (argc < 1)
+        return fail_map("delete", "url must be a string", 0, 0);
+    memset(&res, 0, sizeof res);
+    if (spec_from_args(args, &ctx, &spec, 0) != 0) {
+        result = fail_map("delete", ctx.err, 0, 0);
+        spec_free(&spec);
+        return result;
+    }
+    if (spec.method[0] == '\0' || strcmp(spec.method, "GET") == 0)
+        snprintf(spec.method, sizeof spec.method, "DELETE");
+
+    failure = send_request(&spec, "delete", NULL, &res);
+    spec_free(&spec);
+    if (failure) {
+        mz_http_result_free(&res);
+        return failure;
+    }
+    if (!status_is_2xx(res.status)) {
+        long status = res.status;
+        mz_http_result_free(&res);
+        return status_failure("delete", status);
+    }
+    result = json_result("delete", &res, 1);
+    mz_http_result_free(&res);
+    return result;
+}
+
+/* request_raw(spec) -> full response regardless of status:
+ *   {ok, status, headers, body, content_type, final_url}
+ * A transport failure still returns {ok:false, error, kind}; an HTTP error
+ * status is NOT a failure here, which is what makes 404/500 inspectable. */
+static mz_value *ex_request_raw(const mz_value *args, size_t argc) {
+    request_spec spec;
+    mz_http_result res;
+    spec_ctx ctx = {"request_raw", NULL, 0};
+    char err[MZ_HTTP_ERROR_CAP];
+    mz_value *failure;
+    mz_value *result;
+
+    ctx.err = err;
+    ctx.errcap = sizeof err;
+    if (argc < 1)
+        return fail_map("request_raw", "expected a request spec map", 0, 0);
+    memset(&res, 0, sizeof res);
+    if (spec_from_args(args, &ctx, &spec, 0) != 0) {
+        result = fail_map("request_raw", ctx.err, 0, 0);
+        spec_free(&spec);
+        return result;
+    }
+    failure = send_request(&spec, "request_raw", NULL, &res);
+    spec_free(&spec);
+    if (failure) {
+        mz_http_result_free(&res);
+        return failure;
+    }
+    result = raw_result("request_raw", &res);
+    mz_http_result_free(&res);
+    return result;
+}
+
 /* ------------------------------------------------------------------ */
 /* module descriptor                                                   */
 /* ------------------------------------------------------------------ */
@@ -872,6 +1249,10 @@ static const mz_export k_exports[] = {
     { "describe_response", 1, ex_describe_response },
     { "json_query", 1, ex_json_query },
     { "json_stringify", 1, ex_json_stringify },
+    { "put_json", 2, ex_put_json },
+    { "patch_json", 2, ex_patch_json },
+    { "delete", 1, ex_delete },
+    { "request_raw", 1, ex_request_raw },
 };
 
 const mz_module_desc *mz_module_init(void) {

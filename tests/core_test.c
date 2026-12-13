@@ -35,6 +35,25 @@ static void check_url(const char *url, int want_ok, const char *what) {
         printf("  unexpectedly accepted\n");
 }
 
+
+/* Convenience wrapper for the transport tests: the public API takes a
+ * request struct, but these tests only vary method/url/body/type/timeout. */
+static int do_req(const char *method, const char *url, const char *body,
+                  size_t body_len, const char *ctype, long timeout_ms,
+                  mz_http_result *res) {
+    mz_http_request req;
+    memset(&req, 0, sizeof req);
+    req.method = method;
+    req.url = url;
+    req.body = body;
+    req.body_len = body_len;
+    req.content_type = ctype;
+    req.timeout_ms = timeout_ms;
+    req.follow_redirects = 1;
+    req.verify_tls = 1;
+    return mz_http_perform(&req, res);
+}
+
 static void test_urls(void) {
     check_url("https://example.com/", 1, "url: basic https");
     check_url("http://example.com:8080/a/b?x=1&y=2#sec", 1, "url: port/query/fragment");
@@ -322,33 +341,32 @@ static void test_transport(const char *base) {
     char err[MZ_HTTP_ERROR_CAP];
 
     snprintf(url, sizeof url, "%s/health", base);
-    CHECK(mz_http_perform("GET", url, NULL, 0, NULL, 5000, NULL, &res) == 0 &&
+    CHECK(do_req("GET", url, NULL, 0, NULL, 5000, &res) == 0 &&
               res.status == 200 && res.body &&
               !strcmp(res.body, "OK"),
           "transport: GET /health returns 200 OK");
     mz_http_result_free(&res);
 
     snprintf(url, sizeof url, "%s/echo", base);
-    CHECK(mz_http_perform("POST", url, "{\"a\":1}", 7, "application/json", 5000,
-                          NULL, &res) == 0 &&
+    CHECK(do_req("POST", url, "{\"a\":1}", 7, "application/json", 5000, &res) == 0 &&
               res.status == 200 && res.body && !strcmp(res.body, "echo:7"),
           "transport: POST sends the exact body");
     mz_http_result_free(&res);
 
     snprintf(url, sizeof url, "%s/status/404", base);
-    CHECK(mz_http_perform("GET", url, NULL, 0, NULL, 5000, NULL, &res) == 0 &&
+    CHECK(do_req("GET", url, NULL, 0, NULL, 5000, &res) == 0 &&
               res.status == 404,
           "transport: non-2xx statuses are returned, not errors");
     mz_http_result_free(&res);
 
     snprintf(url, sizeof url, "%s/redirect", base);
-    CHECK(mz_http_perform("GET", url, NULL, 0, NULL, 5000, NULL, &res) == 0 &&
+    CHECK(do_req("GET", url, NULL, 0, NULL, 5000, &res) == 0 &&
               res.status == 200 && res.body && !strcmp(res.body, "OK"),
           "transport: follows redirects");
     mz_http_result_free(&res);
 
     snprintf(url, sizeof url, "%s/json", base);
-    CHECK(mz_http_perform("GET", url, NULL, 0, NULL, 5000, NULL, &res) == 0 &&
+    CHECK(do_req("GET", url, NULL, 0, NULL, 5000, &res) == 0 &&
               res.status == 200 && res.body,
           "transport: GET /json returns a body");
     if (res.body) {
@@ -364,17 +382,167 @@ static void test_transport(const char *base) {
     mz_http_result_free(&res);
 
     /* invalid URL: rejected before any I/O */
-    CHECK(mz_http_perform("GET", "file:///etc/passwd", NULL, 0, NULL, 5000, NULL,
+    CHECK(do_req("GET", "file:///etc/passwd", NULL, 0, NULL, 5000,
                           &res) != 0 &&
               res.code == MZ_HTTP_ERR_URL,
           "transport: refuses non-http URLs before connecting");
 
     /* unreachable peer: a transport error, not a crash */
-    CHECK(mz_http_perform("GET", "http://127.0.0.1:1/", NULL, 0, NULL, 1500,
-                          NULL, &res) != 0 &&
+    CHECK(do_req("GET", "http://127.0.0.1:1/", NULL, 0, NULL, 1500, &res) != 0 &&
               res.code == MZ_HTTP_ERR_TRANSPORT && res.error[0],
           "transport: connection failures are reported");
     (void)err;
+}
+
+
+/* Every new transport capability, against the loopback server. */
+static void test_transport_v2(const char *base) {
+    char url[256];
+    mz_http_result res;
+    mz_http_request req;
+
+    /* response headers are collected and lowercased */
+    snprintf(url, sizeof url, "%s/headers", base);
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = url;
+    req.timeout_ms = 5000;
+    req.verify_tls = 1;
+    req.want_headers = 1;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200 &&
+              res.header_count >= 3,
+          "v2: response headers are collected");
+    {
+        int found_custom = 0, found_ct = 0;
+        for (size_t i = 0; i < res.header_count; i++) {
+            if (!strcmp(res.headers[i].key, "x-custom-header") &&
+                !strcmp(res.headers[i].value, "custom-value"))
+                found_custom = 1;
+            if (!strcmp(res.headers[i].key, "content-type"))
+                found_ct = 1;
+        }
+        CHECK(found_custom, "v2: header names are lowercased, values exact");
+        CHECK(found_ct, "v2: content-type header is present");
+    }
+    mz_http_result_free(&res);
+
+    /* request headers reach the server */
+    snprintf(url, sizeof url, "%s/method", base);
+    {
+        mz_http_header hdrs[2] = {{"X-Test", "abc"},
+                                  {"Content-Type", "text/plain"}};
+        memset(&req, 0, sizeof req);
+        req.method = "PUT";
+        req.url = url;
+        req.body = "hello";
+        req.body_len = 5;
+        req.headers = hdrs;
+        req.header_count = 2;
+        req.timeout_ms = 5000;
+        CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200 &&
+                  res.body && strstr(res.body, "\"method\": \"PUT\"") &&
+                  strstr(res.body, "\"x-test\": \"abc\"") &&
+                  strstr(res.body, "\"body\": \"hello\"") &&
+                  strstr(res.body, "\"content_type\": \"text/plain\""),
+              "v2: custom method, headers and body reach the server");
+        mz_http_result_free(&res);
+    }
+
+    /* custom verb via CUSTOMREQUEST */
+    memset(&req, 0, sizeof req);
+    req.method = "OPTIONS";
+    req.url = url;
+    req.timeout_ms = 5000;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200 &&
+              res.body && strstr(res.body, "\"method\": \"OPTIONS\""),
+          "v2: an arbitrary method token is sent verbatim");
+    mz_http_result_free(&res);
+
+    /* user agent */
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = url;
+    req.user_agent = "mz-test-agent/9";
+    req.timeout_ms = 5000;
+    /* GET /method is a 404 by design; the body still tells us nothing, so
+     * use POST which the server echoes. */
+    req.method = "POST";
+    req.body = "x";
+    req.body_len = 1;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200 &&
+              res.body && strstr(res.body, "mz-test-agent/9"),
+          "v2: custom user agent is sent");
+    mz_http_result_free(&res);
+
+    /* basic auth */
+    memset(&req, 0, sizeof req);
+    req.method = "POST";
+    req.url = url;
+    req.username = "user";
+    req.password = "pass";
+    req.body = "x";
+    req.body_len = 1;
+    req.timeout_ms = 5000;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200 &&
+              res.body && strstr(res.body, "\"authorization\": \"yes\""),
+          "v2: basic auth produces an Authorization header");
+    mz_http_result_free(&res);
+
+    /* redirect control: off means the 302 is visible */
+    snprintf(url, sizeof url, "%s/redirect", base);
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = url;
+    req.timeout_ms = 5000;
+    req.follow_redirects = 0;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 302,
+          "v2: follow_redirects=false exposes the redirect itself");
+    mz_http_result_free(&res);
+
+    /* redirect control: on follows it */
+    req.follow_redirects = 1;
+    CHECK(mz_http_perform(&req, &res) == 0 && res.status == 200,
+          "v2: follow_redirects=true follows the redirect");
+    mz_http_result_free(&res);
+
+    /* timeout is classified, not just reported as a generic error */
+    snprintf(url, sizeof url, "%s/slow", base);
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = url;
+    req.timeout_ms = 300;
+    CHECK(mz_http_perform(&req, &res) != 0 &&
+              res.kind == MZ_HTTP_KIND_TIMEOUT,
+          "v2: a slow server is reported as a timeout");
+    mz_http_result_free(&res);
+
+    /* connection failure is classified as connect, never as an HTTP status */
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = "http://127.0.0.1:1/";
+    req.timeout_ms = 1500;
+    CHECK(mz_http_perform(&req, &res) != 0 &&
+              res.kind == MZ_HTTP_KIND_CONNECT && res.status == 0,
+          "v2: refused connection is a connect failure, not an HTTP status");
+    mz_http_result_free(&res);
+
+    /* DNS failure has its own class */
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = "http://nonexistent.invalid.example/";
+    req.timeout_ms = 5000;
+    CHECK(mz_http_perform(&req, &res) != 0 &&
+              (res.kind == MZ_HTTP_KIND_DNS || res.kind == MZ_HTTP_KIND_CONNECT),
+          "v2: unresolvable host is a dns/connect failure");
+    mz_http_result_free(&res);
+
+    /* a non-http scheme is rejected before any I/O */
+    memset(&req, 0, sizeof req);
+    req.method = "GET";
+    req.url = "file:///etc/passwd";
+    CHECK(mz_http_perform(&req, &res) != 0 && res.kind == MZ_HTTP_KIND_URL,
+          "v2: non-http schemes are rejected pre-flight");
+    mz_http_result_free(&res);
 }
 
 int main(int argc, char **argv) {
@@ -386,6 +554,7 @@ int main(int argc, char **argv) {
     test_describe();
     if (argc > 1) {
         test_transport(argv[1]);
+        test_transport_v2(argv[1]);
     } else {
         g_fail++;
         printf("FAIL: base URL argument is required for transport tests\n");
