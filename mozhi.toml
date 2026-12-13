@@ -1,6 +1,6 @@
 [package]
 name = "mz-http"
-version = "2.0.0"
+version = "2.1.0"
 description = "Fail-closed HTTP client helpers for Mozhi, delivered as an MZX binary module"
 authors = ["mozhi-cb"]
 license = "MIT"
@@ -28,9 +28,18 @@ module = "mz_http"              # import-facing name (no hyphens)
 abi = "1"                       # MZX ABI v1: mz_module_init + mz_value_free
 
 [mzx.exports]
+all = 1
+all_settled = 1
+any = 1
+await = 1
 build_request = 1
+cancel = 1
+catch = 2
 delete = 1
+delete_async = 1
 describe_response = 1
+download_async = 2
+get_async = 1
 get_json = 1
 is_client_error = 1
 is_redirect = 1
@@ -38,10 +47,17 @@ is_server_error = 1
 json_query = 1
 json_stringify = 1
 merge_headers = 2
+patch_async = 1
 patch_json = 2
+post_async = 1
 post_json = 2
+put_async = 1
 put_json = 2
+race = 1
+release = 1
 request = 1
+request_async = 1
 request_raw = 1
 status_ok = 1
+then = 2
 version = 0

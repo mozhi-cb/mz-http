@@ -1,18 +1,54 @@
 {
   "name": "mz-http",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "module": "mz_http",
   "exports": [
     {
+      "name": "all",
+      "arity": 1
+    },
+    {
+      "name": "all_settled",
+      "arity": 1
+    },
+    {
+      "name": "any",
+      "arity": 1
+    },
+    {
+      "name": "await",
+      "arity": 1
+    },
+    {
       "name": "build_request",
       "arity": 1
+    },
+    {
+      "name": "cancel",
+      "arity": 1
+    },
+    {
+      "name": "catch",
+      "arity": 2
     },
     {
       "name": "delete",
       "arity": 1
     },
     {
+      "name": "delete_async",
+      "arity": 1
+    },
+    {
       "name": "describe_response",
+      "arity": 1
+    },
+    {
+      "name": "download_async",
+      "arity": 2
+    },
+    {
+      "name": "get_async",
       "arity": 1
     },
     {
@@ -44,19 +80,43 @@
       "arity": 2
     },
     {
+      "name": "patch_async",
+      "arity": 1
+    },
+    {
       "name": "patch_json",
       "arity": 2
+    },
+    {
+      "name": "post_async",
+      "arity": 1
     },
     {
       "name": "post_json",
       "arity": 2
     },
     {
+      "name": "put_async",
+      "arity": 1
+    },
+    {
       "name": "put_json",
       "arity": 2
     },
     {
+      "name": "race",
+      "arity": 1
+    },
+    {
+      "name": "release",
+      "arity": 1
+    },
+    {
       "name": "request",
+      "arity": 1
+    },
+    {
+      "name": "request_async",
       "arity": 1
     },
     {
@@ -66,6 +126,10 @@
     {
       "name": "status_ok",
       "arity": 1
+    },
+    {
+      "name": "then",
+      "arity": 2
     },
     {
       "name": "version",

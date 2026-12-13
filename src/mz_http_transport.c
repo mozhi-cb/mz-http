@@ -423,7 +423,7 @@ static const char *apply_options(CURL *easy, const mz_http_request *req,
     TRY(MZ_CURLOPT_URL, req->url);
     TRY(MZ_CURLOPT_USERAGENT,
         (req->user_agent && req->user_agent[0]) ? req->user_agent
-                                                : "mz_http/2.0.0 (MZX module)");
+                                                : "mz_http/2.1.0 (MZX module)");
     TRY(MZ_CURLOPT_NOSIGNAL, 1L);
     TRY(MZ_CURLOPT_ACCEPT_ENCODING, "");
     TRY(MZ_CURLOPT_ERRORBUFFER, curl_errbuf);

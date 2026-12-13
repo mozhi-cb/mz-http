@@ -110,7 +110,7 @@ static void test_descriptor(const mz_module_desc *desc) {
         return;
     CHECK(strcmp(desc->name, "mz-http") == 0,
           "identity: descriptor name matches [package] name");
-    CHECK(strcmp(desc->version, "2.0.0") == 0, "identity: version is 2.0.0");
+    CHECK(strcmp(desc->version, "2.1.0") == 0, "identity: version is 2.1.0");
     CHECK(desc->abi == MZX_ABI_VERSION, "identity: reports ABI 1");
     CHECK(desc->export_count == 33, "exports: 33 functions (sync + futures)");
     CHECK(mz_module_init2(NULL) == desc, "init2 falls back to the v1 descriptor");
@@ -147,8 +147,8 @@ static void test_descriptor(const mz_module_desc *desc) {
 static void test_version(const mz_module_desc *desc) {
     mz_value *v = call(desc, "version", NULL, 0);
     CHECK(v && v->type == MZ_VALUE_STRING &&
-              strncmp(v->as.s.ptr, "mz-http 2.0.0", 13) == 0,
-          "version: reports mz-http 2.0.0");
+              strncmp(v->as.s.ptr, "mz-http 2.1.0", 13) == 0,
+          "version: reports mz-http 2.1.0");
     mz_value_free(v);
 }
 

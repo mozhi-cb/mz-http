@@ -42,7 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MZM_VERSION "2.0.0"
+#define MZM_VERSION "2.1.0"
 #define MZM_ERROR_CAP 512
 
 /* ------------------------------------------------------------------ */
