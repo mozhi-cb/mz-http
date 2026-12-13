@@ -126,6 +126,10 @@ class Handler(BaseHTTPRequestHandler):
                 n = self.server.request_counts.get(key, 0) + 1
                 self.server.request_counts[key] = n
             self._send(code, b"counted:%d" % n)
+        elif self.path == "/big":
+            # 300 KiB of deterministic bytes, for download/progress tests.
+            self._send(200, bytes((i * 7 + 3) & 0xFF for i in range(300 * 1024)),
+                       "application/octet-stream")
         elif self.path == "/empty":
             self._send(200, b"")
         else:

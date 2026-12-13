@@ -414,6 +414,53 @@ static int fetch_hit_count(const char *path) {
     return hits;
 }
 
+/* Progress recording for the download test. */
+typedef struct {
+    int calls;
+    long long last_received;
+    long long last_total;
+    int saw_partial;
+} progress_log;
+
+static void record_progress(mz_future *f, long long received, long long total,
+                            void *ctx) {
+    progress_log *p = (progress_log *)ctx;
+    (void)f;
+    p->calls++;
+    p->last_received = received;
+    p->last_total = total;
+    if (received > 0 && received < total)
+        p->saw_partial = 1;
+}
+
+static void test_progress(void) {
+    static const char *path = "/tmp/mz_future_progress.bin";
+    mz_http_request req;
+    progress_log log;
+    mz_future *f;
+
+    printf("-- download progress\n");
+    memset(&log, 0, sizeof log);
+    remove(path);
+    make_req(&req, "GET", NULL);
+    req.url = url_of("/big");
+    f = mz_future_download(&req, path);
+    CHECK(f != NULL, "progress: a download future is created");
+    if (!f)
+        return;
+    mz_future_set_progress(f, record_progress, &log);
+    CHECK(mz_future_wait(f, 20000) == 1, "progress: the download settles");
+    CHECK(mz_future_state_of(f) == MZ_FUTURE_COMPLETED,
+          "progress: it completed");
+    CHECK(log.calls > 0, "progress: the callback ran");
+    CHECK(log.last_received == log.last_total && log.last_total > 0,
+          "progress: the final report reaches the body size");
+    if (log.last_total > 131072)
+        CHECK(log.saw_partial, "progress: a large body reports partial sizes");
+    remove(path);
+    mz_future_release(f);
+}
+
 static void test_retry(void) {
     mz_http_request req;
     mz_future *f;
@@ -573,6 +620,7 @@ int main(int argc, char **argv) {
     test_then_catch();
     test_churn();
     test_retry();
+    test_progress();
     test_download();
     test_shutdown_clean();
 

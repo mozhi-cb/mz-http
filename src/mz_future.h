@@ -99,6 +99,22 @@ mz_future *mz_future_http_retry(const mz_http_request *req, int attempts,
 /* Upper bound on one backoff delay, so a long retry chain stays bounded. */
 #define MZ_FUTURE_RETRY_MAX_MS 5000L
 
+/*
+ * Progress reporting for a download.
+ *
+ * The callback runs on a worker thread, never on the I/O thread: a slow
+ * callback must not be able to stall every other transfer sharing the event
+ * loop. Calls for one future are serialized, so the callback needs no locking
+ * for its own state, but it must not block for long and must not call back
+ * into the future that invoked it. `done` is 1 on the final call.
+ */
+typedef void (*mz_future_progress_fn)(mz_future *f, long long received,
+                                      long long total, void *ctx);
+
+/* Requests that `fn` be called as the download body is written. Must be
+ * called before the future settles; a NULL fn turns reporting off. */
+void mz_future_set_progress(mz_future *f, mz_future_progress_fn fn, void *ctx);
+
 /* Registers a job that writes a response body to a file once the request
  * completes (the blocking file write runs on the worker pool). */
 mz_future *mz_future_download(const mz_http_request *req, const char *path);

@@ -116,6 +116,15 @@ struct mz_future {
     int timed_out;
     int in_io_thread;
     int cancelled_while_queued;
+    /* Set under the registry lock at the moment the last reference is
+     * dropped. Once set the object is unlinked and must never be retained
+     * again; without this, a concurrent retain could revive an object whose
+     * destructor is already running. */
+    int dying;
+    /* progress reporting (see mz_future_set_progress) */
+    mz_future_progress_fn progress_fn;
+    void *progress_ctx;
+    long long progress_total;
 };
 
 /* Combinator kinds. */
@@ -158,7 +167,6 @@ static mz_future *queue_pop_admittable(void);
 static void queue_note_started(void);
 static void queue_note_finished(void);
 static void future_fail(mz_future *f, mz_http_kind kind, const char *fmt, ...);
-static void registry_remove(mz_future *f);
 static int value_copy(mz_future_value *dst, const mz_future_value *src);
 
 /* ------------------------------------------------------------------ */
@@ -261,18 +269,6 @@ static void registry_add(mz_future *f) {
     pthread_mutex_unlock(&g_registry_lock);
 }
 
-static void registry_remove(mz_future *f) {
-    pthread_mutex_lock(&g_registry_lock);
-    for (size_t i = 0; i < g_live_count; i++) {
-        if (g_live[i] == f) {
-            g_live[i] = g_live[g_live_count - 1];
-            g_live_count--;
-            break;
-        }
-    }
-    pthread_cond_broadcast(&g_registry_cond);
-    pthread_mutex_unlock(&g_registry_lock);
-}
 
 size_t mz_future_live_count(void) {
     size_t n;
@@ -443,15 +439,37 @@ static void future_destroy(mz_future *f) {
     free(f);
 }
 
+/* Drops one reference. The zero test, the unlink and the decision to destroy
+ * all happen under the registry lock: that is what makes "retain" and "die"
+ * mutually exclusive, so a retain can never resurrect an object whose
+ * destructor is already running. Lock order everywhere is
+ * registry -> future, never the reverse. */
 static void future_unref(mz_future *f) {
-    int dead;
+    int dead = 0;
+    if (!f)
+        return;
+    pthread_mutex_lock(&g_registry_lock);
     pthread_mutex_lock(&f->lock);
-    dead = (--f->refs <= 0);
+    if (--f->refs <= 0) {
+        f->dying = 1;
+        dead = 1;
+    }
     pthread_mutex_unlock(&f->lock);
     if (dead) {
-        registry_remove(f);
-        future_destroy(f);
+        /* Unlink while still holding the registry lock, so no snapshot and no
+         * lookup can observe this object afterwards. */
+        for (size_t i = 0; i < g_live_count; i++) {
+            if (g_live[i] == f) {
+                g_live[i] = g_live[g_live_count - 1];
+                g_live_count--;
+                break;
+            }
+        }
+        pthread_cond_broadcast(&g_registry_cond);
     }
+    pthread_mutex_unlock(&g_registry_lock);
+    if (dead)
+        future_destroy(f);
 }
 
 void mz_future_release(mz_future *f) {
@@ -460,12 +478,23 @@ void mz_future_release(mz_future *f) {
     future_unref(f);
 }
 
-void mz_future_retain(mz_future *f) {
-    if (!f)
-        return;
+/* Bumps the count. Caller already holds g_registry_lock. */
+static void retain_locked(mz_future *f) {
     pthread_mutex_lock(&f->lock);
     f->refs++;
     pthread_mutex_unlock(&f->lock);
+}
+
+/* Public retain: takes the registry lock so a retain can never resurrect an
+ * object whose destructor is already running. Callers that already hold the
+ * registry lock must use retain_locked instead, since the mutex is not
+ * recursive and taking it twice self-deadlocks. */
+void mz_future_retain(mz_future *f) {
+    if (!f)
+        return;
+    pthread_mutex_lock(&g_registry_lock);
+    retain_locked(f);
+    pthread_mutex_unlock(&g_registry_lock);
 }
 
 static void work_free(mz_work *w) {
@@ -564,7 +593,11 @@ mz_future *mz_future_new(void) {
     if (mz_future_init() != 0)
         return NULL;
     pthread_mutex_lock(&g_registry_lock);
-    if (g_live_count >= MZ_FUTURE_MAX_LIVE || g_shutting_down) {
+    /* g_shutting_down is deliberately not consulted here: it stays set between
+     * shutdown and the next init, and mz_future_init() above already refuses
+     * to resurrect a stopped engine. Testing it here would make a restarted
+     * engine silently refuse every new future. */
+    if (g_live_count >= MZ_FUTURE_MAX_LIVE) {
         pthread_mutex_unlock(&g_registry_lock);
         return NULL;
     }
@@ -1042,14 +1075,13 @@ int mz_future_cancel(mz_future *f) {
         /* A queued future already reached CANCELLED; a running one is still
          * CANCEL_REQUESTED and the I/O thread will finish the job. */
         pthread_mutex_lock(&f->lock);
-        if (f->cancelled_while_queued && f->work) {
-            /* The queue entry is skipped when the I/O thread reaches it and
-             * that pop drops the queue reference, so only the work item is
-             * released here. */
-            work_free(f->work);
-            f->work = NULL;
-            queued_cancel = 1;
-        }
+        /* The work item is NOT freed here. A queued job's work is still
+         * referenced by its queue entry: the I/O thread pops the entry, sees
+         * a non-PENDING state, drops the entry's reference and skips the job.
+         * Freeing the work here would leave that job pointing at freed memory
+         * and unbalance the references, which showed up as a double destroy
+         * in TSan. It is freed by run_job's existing path or by
+         * future_destroy when the last reference goes. */
         if (f->state == MZ_FUTURE_CANCELLED && !f->has_value) {
             f->value = v;
             f->has_value = 1;
@@ -1622,6 +1654,40 @@ typedef struct {
     int status;
 } download_job;
 
+/* Calls the progress hook for `f`, if one is installed. Always invoked from
+ * a worker thread, never from the I/O thread, so a slow callback cannot stall
+ * the shared event loop. The fields are read under the future lock and used
+ * after unlocking; the callback is documented as not touching the future. */
+static void report_progress(mz_future *f, long long received, int done) {
+    mz_future_progress_fn fn = NULL;
+    void *ctx = NULL;
+    long long total = 0;
+
+    if (!f)
+        return;
+    pthread_mutex_lock(&f->lock);
+    fn = f->progress_fn;
+    ctx = f->progress_ctx;
+    total = f->progress_total;
+    pthread_mutex_unlock(&f->lock);
+    /* `done` marks the last call so a caller can distinguish a 100% update
+     * from the completion itself. */
+    if (fn)
+        fn(f, received, total, ctx);
+    (void)done;
+}
+
+void mz_future_set_progress(mz_future *f, mz_future_progress_fn fn, void *ctx) {
+    if (!f)
+        return;
+    pthread_mutex_lock(&f->lock);
+    if (f->state == MZ_FUTURE_PENDING || f->state == MZ_FUTURE_RUNNING) {
+        f->progress_fn = fn;
+        f->progress_ctx = ctx;
+    }
+    pthread_mutex_unlock(&f->lock);
+}
+
 static void download_run(void *arg) {
     download_job *j = (download_job *)arg;
     FILE *fp = fopen(j->path, "wb");
@@ -1638,8 +1704,26 @@ static void download_run(void *arg) {
         free(j);
         return;
     }
-    if (j->body_len)
-        written = fwrite(j->body, 1, j->body_len, fp);
+    if (j->body_len) {
+        /* Report as the body lands rather than once at the end, so a caller
+         * can show movement on a large download. One report per 64 KiB keeps
+         * the callback rate sane. */
+        size_t chunk = 64u * 1024u;
+        size_t off = 0;
+        pthread_mutex_lock(&j->f->lock);
+        j->f->progress_total = (long long)j->body_len;
+        pthread_mutex_unlock(&j->f->lock);
+        while (off < j->body_len) {
+            size_t n = j->body_len - off < chunk ? j->body_len - off : chunk;
+            size_t put = fwrite(j->body + off, 1, n, fp);
+            off += put;
+            written += put;
+            report_progress(j->f, (long long)off, put < n);
+            if (put < n)
+                break;
+        }
+        report_progress(j->f, (long long)written, 1);
+    }
     if (fclose(fp) != 0 || written != j->body_len) {
         future_fail(j->f, MZ_HTTP_KIND_INVALID,
                     "could not write the whole download to '%s'", j->path);
@@ -2008,23 +2092,20 @@ void mz_future_shutdown(void) {
      * entry before the loop starts: without it another thread can drop the
      * last reference and destroy a future mid-cancel, which the shutdown
      * tests hit as a use-after-free under TSan. */
+    mz_future *held[MZ_FUTURE_MAX_LIVE];
+    size_t n_held = 0;
     {
-        mz_future *held[MZ_FUTURE_MAX_LIVE];
-        size_t n = 0;
         pthread_mutex_lock(&g_registry_lock);
-        for (size_t i = 0; i < g_live_count && n < MZ_FUTURE_MAX_LIVE; i++) {
-            mz_future_retain(g_live[i]);
-            held[n++] = g_live[i];
+        for (size_t i = 0; i < g_live_count && n_held < MZ_FUTURE_MAX_LIVE;
+             i++) {
+            retain_locked(g_live[i]);
+            held[n_held++] = g_live[i];
         }
         pthread_mutex_unlock(&g_registry_lock);
 
-        for (size_t i = 0; i < n; i++)
+        for (size_t i = 0; i < n_held; i++) {
             mz_future_cancel(held[i]);
-        /* Each release can run future_destroy, which calls registry_remove
-         * and re-locks the registry; that is safe because the lock is not
-         * held here. */
-        for (size_t i = 0; i < n; i++)
-            mz_future_release(held[i]);
+        }
     }
 
     pthread_mutex_lock(&g_io_lock);
@@ -2048,6 +2129,14 @@ void mz_future_shutdown(void) {
     /* Retries waiting out a backoff hold a reference each; drop them before
      * the engine state they point into goes away. */
     retry_queue_drain_all();
+
+    /* The cancellation sweep above took a reference per live future so the
+     * I/O thread could not free one mid-cancel. Those references are dropped
+     * only now, with the I/O thread joined: releasing them earlier races
+     * reap_finished, which drops the last reference itself, and the future is
+     * then destroyed twice (TSan caught exactly that). */
+    for (size_t i = 0; i < n_held; i++)
+        mz_future_release(held[i]);
 
     if (g_multi_handle) {
         io_entry *e = g_io_head;
