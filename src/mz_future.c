@@ -57,6 +57,10 @@ typedef struct {
     int max_attempts;          /* total tries, 1 = no retry */
     int attempt;               /* 1-based number of the current try */
     long retry_base_ms;        /* first backoff; doubles per attempt */
+    /* streaming hook, see mz_future_set_chunk_cb */
+    mz_future_chunk_fn chunk_fn;
+    void *chunk_ctx;
+    void *chunk_cell;          /* chunk_cell*, owned; freed with the work */
 } mz_work;
 
 /*
@@ -318,6 +322,7 @@ static pthread_mutex_t g_queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static queue_node *g_queue_head = NULL;
 static queue_node *g_queue_tail = NULL;
 static size_t g_running = 0;
+static size_t g_max_running = MZ_FUTURE_MAX_RUNNING;
 static size_t g_queue_len = 0;
 
 static int queue_push(mz_future *f) {
@@ -343,7 +348,7 @@ static int queue_push(mz_future *f) {
 static mz_future *queue_pop_admittable(void) {
     mz_future *out = NULL;
     pthread_mutex_lock(&g_queue_lock);
-    while (g_queue_head && g_running < MZ_FUTURE_MAX_RUNNING) {
+    while (g_queue_head && g_running < g_max_running) {
         queue_node *n = g_queue_head;
         mz_future *f = n->f;
         mz_future_state st;
@@ -515,6 +520,7 @@ static void work_free(mz_work *w) {
     free(w->owned_header_values);
     free(w->owned_headers);
     free(w->download_path);
+    free(w->chunk_cell);   /* chunk_cell, allocated in run_job */
     free(w);
 }
 
@@ -1256,6 +1262,32 @@ static pthread_mutex_t g_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static io_entry *g_pending_attach = NULL;  /* added by submitters */
 static int g_io_stop = 0;
 
+int mz_future_set_max_running(int limit) {
+    int in_force;
+    if (limit < 1)
+        limit = 1;
+    if (limit > MZ_FUTURE_MAX_LIVE)
+        limit = MZ_FUTURE_MAX_LIVE;
+    pthread_mutex_lock(&g_queue_lock);
+    g_max_running = (size_t)limit;
+    pthread_mutex_unlock(&g_queue_lock);
+    /* A raised limit should admit waiting work immediately rather than at the
+     * next poll tick. */
+    mz_future_wakeup();
+    pthread_mutex_lock(&g_queue_lock);
+    in_force = (int)g_max_running;
+    pthread_mutex_unlock(&g_queue_lock);
+    return in_force;
+}
+
+int mz_future_max_running(void) {
+    int v;
+    pthread_mutex_lock(&g_queue_lock);
+    v = (int)g_max_running;
+    pthread_mutex_unlock(&g_queue_lock);
+    return v;
+}
+
 int mz_future_on_io_thread(void) {
     return g_io_started && pthread_equal(pthread_self(), g_io_thread);
 }
@@ -1677,6 +1709,38 @@ static void report_progress(mz_future *f, long long received, int done) {
     (void)done;
 }
 
+/*
+ * Streaming hook plumbing.
+ *
+ * The transport callback takes one void* context, while the future-level hook
+ * is a typed function plus the caller's own context. A small cell carries both
+ * and is owned by the work item, so it lives exactly as long as the job.
+ */
+typedef struct {
+    mz_future_chunk_fn fn;
+    void *ctx;
+    mz_future *future;   /* passed through so the hook can tell who it is */
+} chunk_cell;
+
+static int chunk_trampoline(void *ctx, const char *data, size_t len,
+                            long long received) {
+    chunk_cell *cell = (chunk_cell *)ctx;
+    return cell->fn(cell->future, cell->ctx, data, len, received);
+}
+
+void mz_future_set_chunk_cb(mz_future *f, mz_future_chunk_fn fn, void *ctx) {
+    if (!f || !fn)
+        return;
+    pthread_mutex_lock(&f->lock);
+    /* Only meaningful before the transfer starts: once libcurl owns the easy
+     * handle the write callback is already wired. */
+    if (f->work && !f->work_started) {
+        f->work->chunk_fn = fn;
+        f->work->chunk_ctx = ctx;
+    }
+    pthread_mutex_unlock(&f->lock);
+}
+
 void mz_future_set_progress(mz_future *f, mz_future_progress_fn fn, void *ctx) {
     if (!f)
         return;
@@ -1860,6 +1924,24 @@ static void run_job(mz_future *f) {
             queue_note_finished();
             mz_future_release(f);
             return;
+        }
+        /* Wire streaming if the caller asked for it. The trampoline reads a
+         * cell owned by the work item, so nothing can dangle. */
+        if (f->work && f->work->chunk_fn) {
+            chunk_cell *cell = (chunk_cell *)f->work->chunk_cell;
+            if (!cell) {
+                cell = (chunk_cell *)calloc(1, sizeof *cell);
+                f->work->chunk_cell = cell;
+            }
+            if (cell) {
+                /* Reused across retries rather than freed and reallocated: the
+                 * same work item drives every attempt, and a freed cell would
+                 * leave the transport holding a dangling context. */
+                cell->fn = f->work->chunk_fn;
+                cell->ctx = f->work->chunk_ctx;
+                cell->future = f;
+                mz_http_xfer_set_chunk_cb(x, chunk_trampoline, cell);
+            }
         }
         e->f = f;
         e->xfer = x;

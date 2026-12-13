@@ -190,6 +190,9 @@ typedef struct {
     size_t cap;
     int overflow;
     int oom;
+    /* optional streaming hook, see mz_http_xfer_set_chunk_cb */
+    mz_http_chunk_fn chunk_fn;
+    void *chunk_ctx;
 } body_sink;
 
 /* Response-header collector: every "Name: value" line libcurl reports,
@@ -301,6 +304,13 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t n = size * nmemb;
     if (n == 0)
         return 0;
+    /* Stream first: the callback sees the bytes as they arrive, before they
+     * are buffered, and can abort the transfer by returning 0. */
+    if (sink->chunk_fn) {
+        if (!sink->chunk_fn(sink->chunk_ctx, ptr, n,
+                            (long long)(sink->len + n)))
+            return 0;   /* aborts with CURLE_WRITE_ERROR */
+    }
     if (sink->len + n > MZ_HTTP_MAX_BODY) {
         sink->overflow = 1;
         return 0; /* aborts the transfer with CURLE_WRITE_ERROR */
@@ -395,6 +405,8 @@ const char *mz_http_kind_str(mz_http_kind kind) { return kind_name(kind); }
 
 struct mz_http_xfer {
     CURL *easy;
+    mz_http_chunk_fn chunk_fn;
+    void *chunk_ctx;
     struct curl_slist *headers;
     body_sink sink;
     header_sink hdrs;
@@ -525,6 +537,14 @@ static const char *apply_options(CURL *easy, const mz_http_request *req,
 #undef TRY
     (void)sink;
     return NULL;
+}
+
+void mz_http_xfer_set_chunk_cb(mz_http_xfer *x, mz_http_chunk_fn fn,
+                               void *ctx) {
+    if (!x)
+        return;
+    x->sink.chunk_fn = fn;
+    x->sink.chunk_ctx = ctx;
 }
 
 mz_http_xfer *mz_http_xfer_new(const mz_http_request *req, char *err,

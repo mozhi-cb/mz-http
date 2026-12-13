@@ -44,6 +44,8 @@
 /* Hard cap on simultaneously live futures and on how many may run at once.
  * The second is the scheduler's concurrency limit: further requests queue. */
 #define MZ_FUTURE_MAX_LIVE 256
+/* Default cap on simultaneously running jobs. A caller can lower or raise it
+ * at runtime with mz_future_set_max_running (never above MZ_FUTURE_MAX_LIVE). */
 #define MZ_FUTURE_MAX_RUNNING 32
 
 /* A future's observable state. The names match the documented API and the
@@ -69,6 +71,13 @@ typedef struct {
 
 /* Opaque to callers; defined in mz_future.c. */
 typedef struct mz_future mz_future;
+
+/* Changes the concurrency limit: how many jobs may run at once. Queued work
+ * beyond the limit waits, which is the backpressure mechanism. Returns the
+ * value actually in force (clamped to 1..MZ_FUTURE_MAX_LIVE). Safe to call
+ * while work is in flight; a raised limit admits waiting jobs promptly. */
+int mz_future_set_max_running(int limit);
+int mz_future_max_running(void);
 
 /* Engine lifecycle. mz_future_init is idempotent and thread-safe; the module
  * calls it on first use. mz_future_shutdown cancels everything outstanding,
@@ -114,6 +123,20 @@ typedef void (*mz_future_progress_fn)(mz_future *f, long long received,
 /* Requests that `fn` be called as the download body is written. Must be
  * called before the future settles; a NULL fn turns reporting off. */
 void mz_future_set_progress(mz_future *f, mz_future_progress_fn fn, void *ctx);
+
+/*
+ * Streaming: delivers the response body in chunks as they arrive off the
+ * socket, instead of only at completion.
+ *
+ * The callback runs on the I/O thread, so it must return quickly and must not
+ * call any other mz_future function. Returning 0 aborts the transfer, which
+ * then settles as a transport failure. The body is still buffered, so the
+ * settled value carries it as usual. Must be set before the job starts;
+ * setting it later has no effect on that attempt.
+ */
+typedef int (*mz_future_chunk_fn)(mz_future *f, void *ctx, const char *data,
+                                  size_t len, long long received);
+void mz_future_set_chunk_cb(mz_future *f, mz_future_chunk_fn fn, void *ctx);
 
 /* Registers a job that writes a response body to a file once the request
  * completes (the blocking file write runs on the worker pool). */

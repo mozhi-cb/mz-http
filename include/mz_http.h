@@ -162,6 +162,18 @@ int mz_http_perform(const mz_http_request *req, mz_http_result *res);
  * reported the transfer done. */
 typedef struct mz_http_xfer mz_http_xfer;
 
+/*
+ * Streaming: called with each body chunk as it arrives from the socket,
+ * before the chunk is appended to the buffered body.
+ *
+ * The callback runs on whichever thread drives the transfer, so it must be
+ * quick and must not block. Returning 0 aborts the transfer; `received` is the
+ * cumulative byte count and `len` is this chunk. It must not free or touch the
+ * transfer it belongs to.
+ */
+typedef int (*mz_http_chunk_fn)(void *ctx, const char *data, size_t len,
+                                long long received);
+
 /* Builds a transfer for `req`. The request struct must stay valid for the
  * lifetime of the transfer (the engine copies it). Returns NULL on a
  * rejected URL, an unsupported option or allocation failure with a cause in
@@ -177,6 +189,14 @@ void *mz_http_xfer_easy(mz_http_xfer *x);
  * mz_http_result_free), or -1 on a transport failure also described in
  * `out`. `x` is not freed here. */
 int mz_http_xfer_finish(mz_http_xfer *x, int curl_rc, mz_http_result *out);
+
+/* Installs a streaming callback that sees body bytes as they arrive. With no
+ * callback the body is only buffered, as before. The body is still buffered
+ * when a callback is set (so a caller can stream and keep the result); use a
+ * callback that returns 0 to stop early. Call before submitting the transfer,
+ * and keep `ctx` alive until the transfer is released. */
+void mz_http_xfer_set_chunk_cb(mz_http_xfer *x, mz_http_chunk_fn fn,
+                               void *ctx);
 
 /* Releases a transfer. Removing the easy handle from its multi handle is
  * the caller's job (libcurl requires it before cleanup). */

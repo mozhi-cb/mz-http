@@ -295,6 +295,48 @@ res = mz_http.await(both.handle)
 to settle, `any` completes with the first input that succeeded, and
 `all_settled` completes once all inputs have finished regardless of outcome.
 
+### Retrying
+
+A spec may ask for automatic retries:
+
+```
+r = mz_http.get_async({"url": url, "retries": 3, "retry_delay_ms": 200})
+```
+
+`retries` counts *extra* attempts (so 3 means up to 4 tries) and
+`retry_delay_ms` is the first backoff, doubling each time and capped at 5 s.
+Only failures another attempt could fix are repeated: transport errors (never
+a DNS failure or a malformed URL, which do not change on a second try) and
+HTTP 429 or 5xx. A 404 is returned immediately.
+
+A retry keeps the same handle, so the caller sees one future and one outcome
+however many tries it took. Waiting between attempts does not occupy a
+concurrency slot, and cancelling during a backoff settles the future as
+cancelled and stops the chain.
+
+### Concurrency and backpressure
+
+At most 32 jobs run at once by default; anything else waits in the queue rather
+than being dropped or run unbounded. `mz_future_set_max_running(n)` changes
+that at runtime (clamped to 1..256) and admits waiting work immediately when
+raised. A C caller can lower it to keep a burst of requests from saturating a
+server.
+
+### Streaming
+
+By default a response body is delivered only once the request settles. A C
+caller that wants the bytes as they arrive can install a chunk callback with
+`mz_future_set_chunk_cb(f, fn, ctx)` before the request starts; it runs on the
+event-loop thread, so it must be quick, and returning 0 aborts the transfer.
+The body is still buffered, so the settled value carries it as usual.
+
+### Download progress
+
+`download_async` writes the body to disk on a worker thread. A C caller can
+watch it with `mz_future_set_progress(f, callback, ctx)`; the callback runs on
+a worker (never on the event-loop thread, so it cannot stall other transfers)
+and is called once per 64 KiB and once more with the final size.
+
 ### Cancelling and releasing
 
 `cancel(handle)` asks a request to stop and returns

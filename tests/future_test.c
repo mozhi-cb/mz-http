@@ -433,6 +433,59 @@ static void record_progress(mz_future *f, long long received, long long total,
         p->saw_partial = 1;
 }
 
+/* Streaming: records the chunks a future delivers while it is still in
+ * flight, and proves the body is still buffered in the settled value. */
+typedef struct {
+    int chunks;
+    long long total;
+    int saw_incremental;
+} chunk_log;
+
+static chunk_log g_chunk_log;
+
+/* Deliberately a named function with the exact declared signature, so the
+ * compiler checks the public hook type rather than a cast here. */
+static int record_chunk(mz_future *f, void *ctx, const char *data, size_t len,
+                        long long received) {
+    (void)f;
+    (void)data;
+    (void)len;
+    (void)ctx;
+    g_chunk_log.chunks++;
+    g_chunk_log.total = received;
+    if (g_chunk_log.chunks > 1)
+        g_chunk_log.saw_incremental = 1;
+    return 1;
+}
+
+static void test_streaming(void) {
+    mz_http_request req;
+    mz_future *f;
+    mz_future_value v;
+
+    printf("-- streaming responses\n");
+    memset(&g_chunk_log, 0, sizeof g_chunk_log);
+    make_req(&req, "GET", NULL);
+    req.url = url_of("/big");
+    f = mz_future_http(&req);
+    CHECK(f != NULL, "streaming: a future is created");
+    if (!f)
+        return;
+    mz_future_set_chunk_cb(f, record_chunk, NULL);
+    CHECK(mz_future_wait(f, 20000) == 1, "streaming: the request settles");
+    memset(&v, 0, sizeof v);
+    if (mz_future_get(f, &v)) {
+        CHECK(v.result.status == 200, "streaming: status 200");
+        CHECK(v.result.body_len == 300u * 1024u,
+              "streaming: the body is still buffered in full");
+        mz_future_value_clear(&v);
+    }
+    CHECK(g_chunk_log.chunks > 0, "streaming: the callback received chunks");
+    CHECK(g_chunk_log.total == 300 * 1024,
+          "streaming: the byte count reaches the body size");
+    mz_future_release(f);
+}
+
 static void test_progress(void) {
     static const char *path = "/tmp/mz_future_progress.bin";
     mz_http_request req;
@@ -459,6 +512,53 @@ static void test_progress(void) {
         CHECK(log.saw_partial, "progress: a large body reports partial sizes");
     remove(path);
     mz_future_release(f);
+}
+
+static void test_concurrency_limit(void) {
+    mz_http_request req;
+    mz_future *f[6];
+    int created = 0;
+
+    printf("-- configurable concurrency limit\n");
+    CHECK(mz_future_max_running() == 32, "limit: the default is 32");
+    CHECK(mz_future_set_max_running(2) == 2, "limit: can be lowered to 2");
+    CHECK(mz_future_set_max_running(0) == 1, "limit: 0 is clamped to 1");
+    CHECK(mz_future_set_max_running(9999) == MZ_FUTURE_MAX_LIVE,
+          "limit: above the live cap is clamped");
+    mz_future_set_max_running(1);
+
+    /* With a limit of one, six /slow requests must serialize: the first runs
+     * and the rest stay queued, observable as PENDING rather than RUNNING. */
+    make_req(&req, "GET", NULL);
+    req.url = url_of("/slow");
+    for (int i = 0; i < 6; i++) {
+        f[i] = mz_future_http(&req);
+        if (f[i])
+            created++;
+    }
+    CHECK(created == 6, "limit: six futures were created");
+    if (created == 6) {
+        int running = 0, pending = 0;
+        for (int i = 0; i < 60 && !running; i++) {
+            struct timespec ts = {0, 20 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            for (int k = 0; k < 6; k++)
+                if (mz_future_state_of(f[k]) == MZ_FUTURE_RUNNING)
+                    running++;
+        }
+        for (int k = 0; k < 6; k++) {
+            mz_future_state st = mz_future_state_of(f[k]);
+            if (st == MZ_FUTURE_PENDING || st == MZ_FUTURE_RUNNING)
+                pending++;
+        }
+        CHECK(running == 1, "limit: exactly one request runs at a time");
+        CHECK(pending == 6, "limit: the other five are held back, not dropped");
+        mz_future_set_max_running(32);
+        for (int k = 0; k < 6; k++) {
+            CHECK(mz_future_wait(f[k], 30000) == 1, "limit: all six settle");
+            mz_future_release(f[k]);
+        }
+    }
 }
 
 static void test_retry(void) {
@@ -619,7 +719,9 @@ int main(int argc, char **argv) {
     test_combinators();
     test_then_catch();
     test_churn();
+    test_concurrency_limit();
     test_retry();
+    test_streaming();
     test_progress();
     test_download();
     test_shutdown_clean();
