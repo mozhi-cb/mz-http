@@ -110,9 +110,9 @@ static void test_descriptor(const mz_module_desc *desc) {
         return;
     CHECK(strcmp(desc->name, "mz-http") == 0,
           "identity: descriptor name matches [package] name");
-    CHECK(strcmp(desc->version, "1.1.0") == 0, "identity: version is 1.1.0");
+    CHECK(strcmp(desc->version, "2.0.0") == 0, "identity: version is 2.0.0");
     CHECK(desc->abi == MZX_ABI_VERSION, "identity: reports ABI 1");
-    CHECK(desc->export_count == 13, "exports: 13 functions");
+    CHECK(desc->export_count == 17, "exports: 17 functions");
     CHECK(mz_module_init2(NULL) == desc, "init2 falls back to the v1 descriptor");
     CHECK(mz_module_capabilities() == 0, "capabilities: no callbacks claimed");
 
@@ -122,7 +122,8 @@ static void test_descriptor(const mz_module_desc *desc) {
             {"request", 1},        {"status_ok", 1},      {"merge_headers", 2},
             {"build_request", 1},  {"is_redirect", 1},    {"is_client_error", 1},
             {"is_server_error", 1},{"describe_response", 1},{"json_query", 1},
-            {"json_stringify", 1},
+            {"json_stringify", 1}, {"put_json", 2},      {"patch_json", 2},
+            {"delete", 1},         {"request_raw", 1},
         };
         for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
             const mz_export *exp = find_export(desc, want[i].name);
@@ -139,8 +140,8 @@ static void test_descriptor(const mz_module_desc *desc) {
 static void test_version(const mz_module_desc *desc) {
     mz_value *v = call(desc, "version", NULL, 0);
     CHECK(v && v->type == MZ_VALUE_STRING &&
-              strncmp(v->as.s.ptr, "mz-http 1.1.0", 13) == 0,
-          "version: reports mz-http 1.1.0");
+              strncmp(v->as.s.ptr, "mz-http 2.0.0", 13) == 0,
+          "version: reports mz-http 2.0.0");
     mz_value_free(v);
 }
 
@@ -581,6 +582,206 @@ static void test_transport(const mz_module_desc *desc, const char *base) {
     mz_value_free(r);
 }
 
+
+/* ---- v2 exports against the loopback server -------------------------- */
+
+/* Builds {"url": url, key?: value, ...} with up to 3 extra pairs. */
+static mz_value *spec_map(const char *url, const char *k1, mz_value *v1,
+                          const char *k2, mz_value *v2) {
+    mz_value *map = mz_value_map_new(3);
+    mz_value_map_set(map, "url", mz_value_string_new(url));
+    if (k1 && v1) mz_value_map_set(map, k1, v1);
+    if (k2 && v2) mz_value_map_set(map, k2, v2);
+    return map;
+}
+
+static void test_v2_exports(const mz_module_desc *desc, const char *base) {
+    char url[256];
+    int base_len = snprintf(url, sizeof url, "%s", base);
+    (void)base_len;
+
+    /* put_json sends a JSON body and returns the parsed echo */
+    snprintf(url, sizeof url, "%s/reflect", base);
+    {
+        mz_value *data = make_map("a", mz_value_int_new(1), NULL, NULL, NULL, NULL);
+        mz_value *r = call2(desc, "put_json", mz_value_string_new(url), data);
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        CHECK(ok && ok->type == MZ_VALUE_BOOL && ok->as.b == 1 && status &&
+                  status->as.i == 200,
+              "put_json: PUT /reflect returns ok with status 200");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* patch_json */
+    {
+        mz_value *data = make_map("b", mz_value_int_new(2), NULL, NULL, NULL, NULL);
+        mz_value *r = call2(desc, "patch_json", mz_value_string_new(url), data);
+        const mz_value *ok = get(r, "ok");
+        CHECK(ok && ok->type == MZ_VALUE_BOOL && ok->as.b == 1,
+              "patch_json: PATCH /reflect returns ok");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* delete against a 200 endpoint */
+    snprintf(url, sizeof url, "%s/method", base);
+    {
+        mz_value *r = call1(desc, "delete", mz_value_string_new(url));
+        const mz_value *ok = get(r, "ok");
+        CHECK(ok && ok->type == MZ_VALUE_BOOL && ok->as.b == 1,
+              "delete: DELETE /method returns ok");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* a 404 keeps its status and is classified as http, not transport */
+    snprintf(url, sizeof url, "%s/status/404", base);
+    {
+        mz_value *r = call1(desc, "get_json", mz_value_string_new(url));
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        const mz_value *kind = get(r, "kind");
+        CHECK(ok && ok->as.b == 0 && status && status->as.i == 404,
+              "errors: a 404 keeps its status");
+        CHECK(kind && kind->type == MZ_VALUE_STRING &&
+                  strcmp(kind->as.s.ptr, "http") == 0,
+              "errors: a 404 is classified as http");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* invalid JSON keeps the status and does not masquerade as a network error */
+    snprintf(url, sizeof url, "%s/health", base);
+    {
+        mz_value *r = call1(desc, "get_json", mz_value_string_new(url));
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        const mz_value *err = get(r, "error");
+        CHECK(ok && ok->as.b == 0 && status && status->as.i == 200,
+              "errors: invalid JSON keeps the HTTP status");
+        CHECK(err && err->type == MZ_VALUE_STRING &&
+                  strstr(err->as.s.ptr, "not valid JSON") != NULL,
+              "errors: invalid JSON says so");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* transport failure: kind=dns/connect, and no bogus status */
+    {
+        mz_value *r = call1(desc, "get_json",
+                            mz_value_string_new("http://127.0.0.1:1/"));
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        const mz_value *kind = get(r, "kind");
+        CHECK(ok && ok->as.b == 0, "errors: refused connection fails");
+        CHECK(!status, "errors: a transport failure reports no HTTP status");
+        CHECK(kind && kind->type == MZ_VALUE_STRING &&
+                  (strcmp(kind->as.s.ptr, "connect") == 0 ||
+                   strcmp(kind->as.s.ptr, "transport") == 0),
+              "errors: refused connection is classified as connect");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* request_raw exposes headers, content_type and the body verbatim */
+    snprintf(url, sizeof url, "%s/headers", base);
+    {
+        mz_value *spec = spec_map(url, NULL, NULL, NULL, NULL);
+        mz_value *r = call1(desc, "request_raw", spec);
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        const mz_value *hdrs = get(r, "headers");
+        const mz_value *ctype = get(r, "content_type");
+        const mz_value *body = get(r, "body");
+        CHECK(ok && ok->as.b == 1 && status && status->as.i == 200,
+              "request_raw: ok with the real status");
+        CHECK(hdrs && hdrs->type == MZ_VALUE_MAP &&
+                  get(hdrs, "x-custom-header") != NULL,
+              "request_raw: response headers are exposed");
+        CHECK(ctype && ctype->type == MZ_VALUE_STRING &&
+                  strstr(ctype->as.s.ptr, "text/plain") != NULL,
+              "request_raw: content_type is exposed");
+        CHECK(body && body->type == MZ_VALUE_STRING &&
+                  strcmp(body->as.s.ptr, "set") == 0,
+              "request_raw: raw body is returned");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* request_raw reports a 404 as data, not as a failure */
+    snprintf(url, sizeof url, "%s/status/404", base);
+    {
+        mz_value *r = call1(desc, "request_raw", spec_map(url, NULL, NULL, NULL, NULL));
+        const mz_value *ok = get(r, "ok");
+        const mz_value *status = get(r, "status");
+        const mz_value *body = get(r, "body");
+        CHECK(ok && ok->as.b == 1 && status && status->as.i == 404,
+              "request_raw: a 404 is a successful read of an error response");
+        CHECK(body && body->type == MZ_VALUE_STRING &&
+                  strcmp(body->as.s.ptr, "status") == 0,
+              "request_raw: the 404 body is available");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* spec options: header, timeout and methods reach the wire */
+    snprintf(url, sizeof url, "%s/method", base);
+    {
+        mz_value *hdrs = mz_value_map_new(1);
+        mz_value *spec;
+        mz_value *r;
+        const mz_value *ok;
+        mz_value_map_set(hdrs, "X-Test", mz_value_string_new("hdr"));
+        spec = mz_value_map_new(4);
+        mz_value_map_set(spec, "url", mz_value_string_new(url));
+        mz_value_map_set(spec, "method", mz_value_string_new("put"));
+        mz_value_map_set(spec, "headers", hdrs);
+        mz_value_map_set(spec, "body", mz_value_string_new("hi"));
+        r = call1(desc, "request_raw", spec);
+        ok = get(r, "ok");
+        CHECK(ok && ok->as.b == 1, "request_raw: spec with method/headers/body works");
+        {
+            const mz_value *body = get(r, "body");
+            CHECK(body && body->type == MZ_VALUE_STRING &&
+                      strstr(body->as.s.ptr, "\"method\": \"PUT\"") &&
+                      strstr(body->as.s.ptr, "\"x-test\": \"hdr\""),
+                  "request_raw: the spec's method and header reached the server");
+        }
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* verify_tls must be a boolean when present */
+    snprintf(url, sizeof url, "%s/health", base);
+    {
+        mz_value *spec = spec_map(url, "verify_tls", mz_value_int_new(0), NULL, NULL);
+        mz_value *r = call1(desc, "request_raw", spec);
+        const mz_value *ok = get(r, "ok");
+        CHECK(ok && ok->as.b == 0, "options: verify_tls must be a bool");
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
+    /* auth map must have a username */
+    snprintf(url, sizeof url, "%s/method", base);
+    {
+        mz_value *auth = mz_value_map_new(1);
+        mz_value *spec = mz_value_map_new(2);
+        mz_value_map_set(auth, "password", mz_value_string_new("p"));
+        mz_value_map_set(spec, "url", mz_value_string_new(url));
+        mz_value_map_set(spec, "auth", auth);
+        {
+            mz_value *r = call1(desc, "request_raw", spec);
+            const mz_value *ok = get(r, "ok");
+            CHECK(ok && ok->as.b == 0, "options: auth requires a username");
+            if (r && r->type == MZ_VALUE_MAP)
+                mz_value_free(r);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const mz_module_desc *desc = mz_module_init();
 
@@ -592,8 +793,10 @@ int main(int argc, char **argv) {
     test_describe_response(desc);
     test_json(desc);
     test_entry_validation(desc);
-    if (argc > 1)
+    if (argc > 1) {
         test_transport(desc, argv[1]);
+        test_v2_exports(desc, argv[1]);
+    }
     else {
         g_fail++;
         printf("FAIL: base URL argument is required for transport tests\n");

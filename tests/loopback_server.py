@@ -23,8 +23,56 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(length) if length else b""
+
+    def _echo_method(self, body=None):
+        """Reports method + headers + body so tests can assert all three.
+
+        The caller may pass a body it already read: reading the socket twice
+        would block forever on a drained request.  """
+        if body is None:
+            body = self._body()
+        doc = {
+            "method": self.command,
+            "path": self.path,
+            "body_len": len(body),
+            "body": body.decode("utf-8", "replace"),
+            "x-test": self.headers.get("X-Test"),
+            "content_type": self.headers.get("Content-Type"),
+            "user_agent": self.headers.get("User-Agent"),
+            "authorization": "yes" if self.headers.get("Authorization") else None,
+        }
+        self._send(200, json.dumps(doc).encode(), "application/json")
+
+    def do_PUT(self):
+        self._echo_method()
+
+    def do_PATCH(self):
+        self._echo_method()
+
+    def do_DELETE(self):
+        self._echo_method()
+
+    def do_OPTIONS(self):
+        self._echo_method()
+
     def do_GET(self):
-        if self.path == "/health":
+        if self.path == "/headers":
+            body = b"set"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("X-Custom-Header", "custom-value")
+            self.send_header("X-Second", "two")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/slow":
+            import time
+            time.sleep(2)
+            self._send(200, b"late")
+        elif self.path == "/health":
             self._send(200, b"OK")
         elif self.path == "/json":
             self._send(200, json.dumps({"items": [1, 2, 3], "ok": True}).encode(),
@@ -46,6 +94,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found")
 
     def do_POST(self):
+        if self.path in ("/method", "/reflect"):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            if self.path == "/reflect":
+                self._send(200, body, "application/json")
+                return
+            self._echo_method(body)
+            return
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length else b""
         if self.path == "/echo":
