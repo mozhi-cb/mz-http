@@ -7,6 +7,11 @@ performs JSON GET/POST requests (always running `json.validate` before
 `json.parse` so malformed bodies never abort), merges header maps
 case-insensitively and classifies HTTP status codes.
 
+Requests can be issued synchronously, or started as **futures** and awaited
+later. The asynchronous engine is libcurl's multi interface: one I/O thread
+multiplexes every in-flight transfer, so concurrency does not cost a thread per
+request and unrelated requests are never blocked by a slow one.
+
 Every function validates its arguments first and returns
 `{ok: false, error: "<fn>: <message>"}` on invalid input instead of ever
 triggering a native abort. The status predicates return plain booleans.
@@ -14,7 +19,7 @@ triggering a native abort. The status predicates return plain booleans.
 ## Install
 
 ```
-mz i github:mozhi-cb/mz-http@v1.1.0
+mz i github:mozhi-cb/mz-http@v2.1.0
 ```
 
 This is a **binary-only** package: `mz` downloads the `.mzx` container that
@@ -201,7 +206,7 @@ mz_http.json_stringify({ name: "bolt" })    # {"name":"bolt"}
 Returns the module's identity, version and ABI:
 
 ```mozhi
-mz_http.version()    # "mz-http 1.1.0 (MZX binary module, ABI 1; libcurl transport)"
+mz_http.version()    # "mz-http 2.1.0 (MZX binary module, ABI 1; libcurl transport)"
 ```
 
 ### is_client_error(status) -> boolean
@@ -239,16 +244,98 @@ mz_http.describe_response({ ok: true, status: 200, headers: {}, body: "{}" })
 # "HTTP 200 success; headers: 0; body: 2 chars"
 ```
 
+## Futures
+
+An asynchronous request returns a **handle** immediately. The handle is an
+integer; keep it, because it is how the request is collected.
+
+```
+spec = {"url": "https://example.test/items"}
+r = mz_http.get_async(spec)      # -> {ok: true, handle: 12345, state: "pending"}
+h = r.handle                     # the handle identifies this request
+
+req = mz_http.await(h)           # blocks until it settles
+if req.ok:
+    print(req.body)
+mz_http.release(h)               # frees the handle
+```
+
+The exports are `get_async`, `post_async`, `put_async`, `patch_async`,
+`delete_async`, `request_async` (verb taken from the spec) and
+`download_async`, which takes the spec and a destination path:
+
+```
+r = mz_http.download_async({"url": url}, "/tmp/body.bin")
+mz_http.await(r.handle)
+mz_http.release(r.handle)
+```
+
+`await(handle[, timeout_ms])` returns the same shape the synchronous exports
+return: `{ok: true, status, headers, body, content_type, final_url}` on success,
+and on failure `{ok: false, error, kind}` — with `status` and the body kept when
+the server answered but the status was not a 2xx. A timeout while waiting
+returns `{ok: false, kind: "timeout"}` and leaves the request running.
+
+The spec is the same request map the synchronous exports take, so timeouts,
+redirects, TLS options, auth and headers work identically.
+
+### Composing futures
+
+`all`, `race`, `any` and `all_settled` take an array of handles and return a
+handle for the combined result:
+
+```
+a = mz_http.get_async({"url": u1}).handle
+b = mz_http.get_async({"url": u2}).handle
+both = mz_http.all([a, b])       # -> {ok: true, handle: ...}
+res = mz_http.await(both.handle)
+```
+
+`all` completes when every input succeeds, `race` settles with the first input
+to settle, `any` completes with the first input that succeeded, and
+`all_settled` completes once all inputs have finished regardless of outcome.
+
+### Cancelling and releasing
+
+`cancel(handle)` asks a request to stop and returns
+`{ok: true, cancelled, state}`; `cancelled` is false when the request had
+already finished. `release(handle)` frees the handle and its resources. A
+released handle is dead: using it again returns an error rather than reading
+freed memory. Handles are a fixed pool of 64, so release the ones you are done
+with — `get_async` reports a clear error rather than silently dropping work
+when the pool is exhausted.
+
+`then(handle, spec)` and `catch(handle, spec)` are declared but **not
+implemented**: they return an error saying so. Chaining a follow-up request
+from a worker thread would call back into the Mozhi runtime while the caller is
+blocked in `await`, which the ABI serialises, so the callback form is a
+deadlock rather than a feature. `await` is the supported way to sequence
+requests for now.
+
 ## Testing
 
 ```
 make test
 ```
 
-Tests never touch the network: they exercise request building and validation,
-header merging, status classification and the description of canned response
-maps, plus the pre-network validation failures of `get_json`/`post_json`. The
-packaged container is covered separately by
+`make test` runs three suites against a real loopback HTTP server that the
+harness starts itself — nothing reaches the public network:
+
+| Suite | Covers |
+| --- | --- |
+| `core_test` | request building, validation, header merging, status classification, transport |
+| `module_test` | the same through the ABI, plus every async export end to end |
+| `future_test` | the engine directly: concurrency, cancellation, timeouts, combinators, shutdown |
+
+```
+make sanitize         # core + module + futures under ASan and UBSan
+make sanitize-thread  # the futures engine (and module path) under TSan
+```
+
+Data races are invisible to ASan, so the threaded code is checked with TSan as
+well; both sanitizer targets are run in CI.
+
+The packaged container is covered separately by
 `bash tests/package_test.sh build/mz-http-<triple>.mzx`, which verifies the
 container, checks its identity and exports against `mozhi.toml`, extracts the
 payload and binds it through `mz_module_init`/`mz_value_free`, and proves a
