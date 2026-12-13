@@ -1016,6 +1016,57 @@ static void test_futures(const mz_module_desc *desc, const char *base) {
             mz_value_free(r);
     }
 
+
+    printf("-- futures: handles in the high slot indices round-trip\n");
+    {
+        /* Slot index lands in the high 32 bits of the handle, so a handle is
+         * a large integer. Hold enough futures to push the index up, then
+         * await and release one of the later ones: this catches any truncation
+         * to a plain int on the way through the value system. */
+        mz_value *held[16];
+        size_t n = 0;
+        int ok = 1;
+        for (size_t i = 0; i < 16; i++) {
+            mz_value *r;
+            const mz_value *h;
+            snprintf(url, sizeof url, "%s/health", base);
+            r = call1(desc, "get_async", mz_value_string_new(url));
+            h = get(r, "handle");
+            if (!h || h->type != MZ_VALUE_INT)
+                ok = 0;
+            held[n++] = r;
+        }
+        CHECK(ok, "high-slots: every request produced an integer handle");
+        if (n == 16) {
+            const mz_value *h = get(held[15], "handle");
+            long long raw = h ? h->as.i : 0;
+            CHECK(raw > 0xFFFFFFFFLL,
+                  "high-slots: later slots pack a large handle value");
+            if (raw > 0) {
+                mz_value *a = call2(desc, "await", mz_value_int_new(raw),
+                                    mz_value_int_new(15000));
+                const mz_value *aok = get(a, "ok");
+                CHECK(aok && aok->as.b == 1,
+                      "high-slots: the large handle still resolves");
+                if (a && a->type == MZ_VALUE_MAP)
+                    mz_value_free(a);
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            const mz_value *h = get(held[i], "handle");
+            if (h && h->type == MZ_VALUE_INT) {
+                mz_value *a = call2(desc, "await", mz_value_int_new(h->as.i),
+                                    mz_value_int_new(15000));
+                if (a && a->type == MZ_VALUE_MAP)
+                    mz_value_free(a);
+                mz_value_free(call1(desc, "release",
+                                    mz_value_int_new(h->as.i)));
+            }
+            if (held[i] && held[i]->type == MZ_VALUE_MAP)
+                mz_value_free(held[i]);
+        }
+    }
+
     printf("-- futures: then/catch are explicit about being unavailable\n");
     {
         mz_value *r = call2(desc, "then", mz_value_int_new(0),
