@@ -985,6 +985,37 @@ static void test_futures(const mz_module_desc *desc, const char *base) {
         }
     }
 
+
+    printf("-- futures: retry policy from the spec\n");
+    {
+        mz_value *spec;
+        mz_value *r;
+        const mz_value *h;
+        snprintf(url, sizeof url, "%s/flaky/1/2", base);
+        spec = mz_value_map_new(4);
+        mz_value_map_set(spec, "url", mz_value_string_new(url));
+        mz_value_map_set(spec, "retries", mz_value_int_new(2));
+        mz_value_map_set(spec, "retry_delay_ms", mz_value_int_new(25));
+        r = call1(desc, "get_async", spec);
+        h = get(r, "handle");
+        CHECK(h && h->type == MZ_VALUE_INT,
+              "retries: the spec's retry policy is accepted");
+        if (h && h->type == MZ_VALUE_INT) {
+            mz_value *a = call2(desc, "await", mz_value_int_new(h->as.i),
+                                mz_value_int_new(20000));
+            const mz_value *ok = get(a, "ok");
+            const mz_value *status = get(a, "status");
+            CHECK(ok && ok->as.b == 1,
+                  "retries: a retry that succeeds completes the future");
+            CHECK(status && status->as.i == 200, "retries: status 200");
+            if (a && a->type == MZ_VALUE_MAP)
+                mz_value_free(a);
+            mz_value_free(call1(desc, "release", mz_value_int_new(h->as.i)));
+        }
+        if (r && r->type == MZ_VALUE_MAP)
+            mz_value_free(r);
+    }
+
     printf("-- futures: then/catch are explicit about being unavailable\n");
     {
         mz_value *r = call2(desc, "then", mz_value_int_new(0),

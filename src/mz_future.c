@@ -53,7 +53,36 @@ typedef struct {
     char **owned_header_values;
     char *download_path;
     long timer_ms;
+    /* retry policy; max_attempts == 0 means "unset, never retry" */
+    int max_attempts;          /* total tries, 1 = no retry */
+    int attempt;               /* 1-based number of the current try */
+    long retry_base_ms;        /* first backoff; doubles per attempt */
 } mz_work;
+
+/*
+ * Whether a settled attempt is worth repeating. A transport failure is
+ * transient by nature; an HTTP status is only retried when the server said
+ * the request could be tried again (429) or failed on its side (5xx). A 4xx
+ * is a client error: repeating it cannot help.
+ */
+static int retry_worthy(int had_response, long status, mz_http_kind kind) {
+    if (!had_response)
+        return kind != MZ_HTTP_KIND_INVALID && kind != MZ_HTTP_KIND_URL;
+    return status == 429 || (status >= 500 && status <= 599);
+}
+
+/* Backoff before the next attempt: base * 2^(attempt-1), capped so a long
+ * retry chain cannot sleep for minutes. */
+static long retry_delay_ms(const mz_work *w) {
+    long delay = (w && w->retry_base_ms > 0) ? w->retry_base_ms : 200;
+    int shift = (w && w->attempt > 0) ? w->attempt - 1 : 0;
+    if (shift > 5)
+        shift = 5;
+    delay <<= shift;
+    if (delay > MZ_FUTURE_RETRY_MAX_MS)
+        delay = MZ_FUTURE_RETRY_MAX_MS;
+    return delay;
+}
 
 /* ------------------------------------------------------------------ */
 /* the future object                                                   */
@@ -1247,6 +1276,168 @@ static void drain_pending_attach(void) {
 }
 
 /* Collects finished transfers and completes their futures. */
+/*
+ * Futures waiting out a retry backoff. They are deliberately outside the
+ * scheduler queue: a sleeping retry must not occupy a concurrency slot or
+ * delay a fresh request. The I/O thread moves each entry back into the queue
+ * once its deadline passes, and shortens its own poll timeout to match.
+ */
+typedef struct retry_node {
+    mz_future *f;               /* owned reference */
+    unsigned long long due_ms;  /* CLOCK_MONOTONIC deadline */
+    struct retry_node *next;
+} retry_node;
+
+static retry_node *g_retry_head = NULL;
+static pthread_mutex_t g_retry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static unsigned long long monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ull +
+           (unsigned long long)ts.tv_nsec / 1000000ull;
+}
+
+/* Schedules `f` for another attempt; the caller's reference is transferred. */
+static int retry_schedule(mz_future *f, long delay_ms) {
+    retry_node *n = (retry_node *)calloc(1, sizeof *n);
+    if (!n)
+        return -1;
+    n->f = f;
+    n->due_ms = monotonic_ms() +
+                (unsigned long long)(delay_ms > 0 ? delay_ms : 0);
+    pthread_mutex_lock(&g_retry_lock);
+    if (!g_retry_head || g_retry_head->due_ms > n->due_ms) {
+        n->next = g_retry_head;
+        g_retry_head = n;
+    } else {
+        retry_node *cur = g_retry_head;
+        while (cur->next && cur->next->due_ms <= n->due_ms)
+            cur = cur->next;
+        n->next = cur->next;
+        cur->next = n;
+    }
+    pthread_mutex_unlock(&g_retry_lock);
+    return 0;
+}
+
+/* Milliseconds until the earliest retry is due, or -1 when none is waiting. */
+static long retry_next_delay_ms(void) {
+    long delay = -1;
+    pthread_mutex_lock(&g_retry_lock);
+    if (g_retry_head) {
+        unsigned long long now = monotonic_ms();
+        delay = g_retry_head->due_ms <= now
+                    ? 0L
+                    : (long)(g_retry_head->due_ms - now);
+    }
+    pthread_mutex_unlock(&g_retry_lock);
+    return delay;
+}
+
+/* Moves every due retry back into the scheduler queue. */
+static void drain_due_retries(void) {
+    for (;;) {
+        mz_future *f = NULL;
+        unsigned long long now = monotonic_ms();
+        pthread_mutex_lock(&g_retry_lock);
+        if (g_retry_head && g_retry_head->due_ms <= now) {
+            retry_node *n = g_retry_head;
+            g_retry_head = n->next;
+            f = n->f;
+            free(n);
+        }
+        pthread_mutex_unlock(&g_retry_lock);
+        if (!f)
+            break;
+        /* Cancelled while waiting: do not resubmit, just drop the reference
+         * the retry queue was holding. */
+        if (mz_future_state_of(f) == MZ_FUTURE_CANCELLED) {
+            mz_future_release(f);
+            continue;
+        }
+        if (queue_push(f) != 0) {
+            future_fail(f, MZ_HTTP_KIND_MEMORY, "out of memory");
+            mz_future_release(f);
+        }
+        mz_future_wakeup();
+    }
+}
+
+/* Frees every queued retry at shutdown. */
+static void retry_queue_drain_all(void) {
+    for (;;) {
+        mz_future *f = NULL;
+        pthread_mutex_lock(&g_retry_lock);
+        if (g_retry_head) {
+            retry_node *n = g_retry_head;
+            g_retry_head = n->next;
+            f = n->f;
+            free(n);
+        }
+        pthread_mutex_unlock(&g_retry_lock);
+        if (!f)
+            break;
+        mz_future_release(f);
+    }
+}
+
+/*
+ * Settles a job that just finished one attempt, retrying first when the
+ * failure is transient and attempts remain.
+ *
+ * A retry does not settle the future at all: the same future is kept alive,
+ * its attempt counter is bumped and it is parked in the retry queue, so the
+ * caller sees one future and one outcome however many tries it took.
+ * Returns 1 when a retry was scheduled. When it returns 0 the value has been
+ * handed to future_complete (ownership moved).
+ */
+static int settle_or_retry(mz_future *f, int had_response, long status,
+                          mz_http_kind kind, mz_future_value *v) {
+    mz_work *w = f->work;
+    if (w && w->max_attempts > 1 && w->attempt < w->max_attempts &&
+        retry_worthy(had_response, status, kind)) {
+        long delay = retry_delay_ms(w);
+        int attempt = w->attempt + 1;
+        int parked = 0;
+        /* The run loop left the future RUNNING. Put it back to PENDING so the
+         * scheduler will admit it again after the backoff; otherwise the pop
+         * sees RUNNING, skips it, and the retry never happens. This is the
+         * one place a settled attempt is rolled back, and it happens under the
+         * lock so a concurrent cancel still wins cleanly (the pop and the
+         * cancel path both check the state under the same lock). */
+        pthread_mutex_lock(&f->lock);
+        if (f->state == MZ_FUTURE_RUNNING) {
+            f->state = MZ_FUTURE_PENDING;
+            w->attempt = attempt;
+            parked = 1;
+        }
+        pthread_mutex_unlock(&f->lock);
+        if (parked && retry_schedule(f, delay) == 0) {
+            mz_future_value_clear(v);
+            mz_future_wakeup();
+            return 1;
+        }
+        /* Could not park it: settle this attempt with the caller's value. */
+        if (parked) {
+            pthread_mutex_lock(&f->lock);
+            if (f->state == MZ_FUTURE_PENDING) {
+                f->state = MZ_FUTURE_RUNNING;
+                w->attempt = attempt - 1;
+            }
+            pthread_mutex_unlock(&f->lock);
+        }
+    }
+    if (had_response && status >= 200 && status <= 299) {
+        future_complete(f, MZ_FUTURE_COMPLETED, v);
+    } else {
+        if (had_response)
+            snprintf(v->error, sizeof v->error, "HTTP %ld", status);
+        future_complete(f, MZ_FUTURE_FAILED, v);
+    }
+    return 0;
+}
+
 static void reap_finished(void) {
     int queued = 0;
     mz_curl_msg *msg;
@@ -1282,20 +1473,13 @@ static void reap_finished(void) {
                                 v.had_response = 1;
                                 v.result = res;
                                 v.kind = MZ_HTTP_KIND_OK;
-                                if (res.status >= 200 && res.status <= 299) {
-                                    future_complete(f, MZ_FUTURE_COMPLETED, &v);
-                                } else {
-                                    /* The response arrived; it is just not a
-                                     * success. Keep every byte of it. */
-                                    snprintf(v.error, sizeof v.error,
-                                             "HTTP %ld", res.status);
-                                    future_complete(f, MZ_FUTURE_FAILED, &v);
-                                }
+                                (void)settle_or_retry(f, 1, res.status,
+                                                      MZ_HTTP_KIND_OK, &v);
                             } else {
                                 v.had_response = 0;
                                 v.result = res;
                                 v.kind = res.kind;
-                                future_complete(f, MZ_FUTURE_FAILED, &v);
+                                (void)settle_or_retry(f, 0, 0, res.kind, &v);
                             }
                         }
                     } else {
@@ -1338,6 +1522,7 @@ static void *io_main(void *arg) {
         if (g_multi.perform(g_multi_handle, &running) != MZ_CURLM_OK)
             running = 0;
         reap_finished();
+        drain_due_retries();
 
         /* Pull queued jobs up to the concurrency limit. */
         for (;;) {
@@ -1354,18 +1539,21 @@ static void *io_main(void *arg) {
 
         if (stop && !g_io_head && !g_pending_attach && queue_length() == 0)
             break;
-        if (g_io_head) {
-            /* Sleep until a socket is ready or 50 ms pass; wakeup() cuts it
-             * short when a new transfer arrives. */
-            g_multi.poll(g_multi_handle, NULL, 0, 50, NULL);
-        } else if (queue_length() > 0) {
-            /* Nothing in flight but work is queued (shouldn't happen, the
-             * admit loop above drains it); give the CPU back briefly. */
-            struct timespec ts = {0, 1000000};
-            nanosleep(&ts, NULL);
-        } else {
-            /* Idle: block on the wakeup pipe rather than spinning. */
-            g_multi.poll(g_multi_handle, NULL, 0, 250, NULL);
+        {
+            /* The sleep is bounded by the next retry deadline as well as by
+             * the usual poll cadence, so a backoff is never rounded up to a
+             * full timeout. A deadline already in the past polls with 0,
+             * which returns immediately and lets the next iteration move it
+             * into the queue. */
+            long wait = 50;
+            long retry_in = retry_next_delay_ms();
+            if (!g_io_head) {
+                /* Nothing in flight: stay responsive but cheap. */
+                wait = queue_length() > 0 ? 1 : 250;
+            }
+            if (retry_in >= 0 && retry_in < wait)
+                wait = retry_in;
+            g_multi.poll(g_multi_handle, NULL, 0, wait, NULL);
         }
     }
     return NULL;
@@ -1639,10 +1827,28 @@ static mz_work *work_new(mz_work_kind kind, const mz_http_request *req) {
     return w;
 }
 
-mz_future *mz_future_http(const mz_http_request *req) {
+mz_future *mz_future_http_retry(const mz_http_request *req, int attempts,
+                                long base_ms) {
+    mz_work *w;
+    mz_future *f;
     if (mz_future_init() != 0 || !req)
         return NULL;
-    return submit(work_new(MZ_WORK_HTTP, req));
+    w = work_new(MZ_WORK_HTTP, req);
+    if (!w)
+        return NULL;
+    if (attempts > 1) {
+        if (attempts > 10)
+            attempts = 10;      /* a documented ceiling, not a silent trim */
+        w->max_attempts = attempts;
+        w->attempt = 1;
+        w->retry_base_ms = base_ms > 0 ? base_ms : 200;
+    }
+    f = submit(w);
+    return f;
+}
+
+mz_future *mz_future_http(const mz_http_request *req) {
+    return mz_future_http_retry(req, 1, 0);
 }
 
 mz_future *mz_future_download(const mz_http_request *req, const char *path) {
@@ -1838,6 +2044,10 @@ void mz_future_shutdown(void) {
             pthread_join(g_workers[i], NULL);
         g_workers_started = 0;
     }
+
+    /* Retries waiting out a backoff hold a reference each; drop them before
+     * the engine state they point into goes away. */
+    retry_queue_drain_all();
 
     if (g_multi_handle) {
         io_entry *e = g_io_head;

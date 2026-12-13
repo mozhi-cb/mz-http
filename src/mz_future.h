@@ -85,6 +85,20 @@ mz_future *mz_future_new(void);
  * strings, so the caller may release its own copies immediately. */
 mz_future *mz_future_http(const mz_http_request *req);
 
+/* As mz_future_http, but a failed attempt is repeated up to `attempts` times
+ * in total (1 = no retry) with exponential backoff starting at `base_ms`.
+ *
+ * Only failures that can plausibly succeed on a second try are repeated:
+ * transport errors (with DNS and an invalid URL excepted) and the statuses
+ * 429 and 5xx. A 4xx is returned to the caller as-is. The retry waits on the
+ * I/O thread's timer, not on a worker, and cancellation during a backoff
+ * settles the future as cancelled. */
+mz_future *mz_future_http_retry(const mz_http_request *req, int attempts,
+                                long base_ms);
+
+/* Upper bound on one backoff delay, so a long retry chain stays bounded. */
+#define MZ_FUTURE_RETRY_MAX_MS 5000L
+
 /* Registers a job that writes a response body to a file once the request
  * completes (the blocking file write runs on the worker pool). */
 mz_future *mz_future_download(const mz_http_request *req, const char *path);

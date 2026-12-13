@@ -158,6 +158,9 @@ typedef struct {
     int want_headers;
     int raw;                                /* return {body, headers, ...}    */
     char *download_path;                    /* *_async download destination   */
+    long retries;                           /* extra attempts; 0 = none       */
+    long retry_delay_ms;                    /* base backoff; 0 = engine default */
+    int has_retries, has_retry_delay;
 } request_spec;
 
 static void spec_free(request_spec *spec) {
@@ -442,6 +445,10 @@ static int spec_from_args(const mz_value *args, spec_ctx *ctx, request_spec *spe
              offsetof(request_spec, has_connect_timeout)},
             {"max_redirects", offsetof(request_spec, max_redirects),
              offsetof(request_spec, has_max_redirects)},
+            {"retries", offsetof(request_spec, retries),
+             offsetof(request_spec, has_retries)},
+            {"retry_delay_ms", offsetof(request_spec, retry_delay_ms),
+             offsetof(request_spec, has_retry_delay)},
         };
         for (size_t i = 0; i < sizeof int_opts / sizeof int_opts[0]; i++) {
             long *slot = (long *)((char *)spec + int_opts[i].off);
@@ -1474,6 +1481,8 @@ static mz_value *fut_start(const mz_value *args, const char *who,
     /* Per-call: a shared buffer would be a data race between two exports,
      * and the runtime may evaluate them from different threads. */
     char errbuf[MZM_ERROR_CAP];
+    int retry_attempts = 1;
+    long retry_base_ms = 0;
 
     memset(&ctx, 0, sizeof ctx);
     ctx.who = who;
@@ -1517,6 +1526,12 @@ static mz_value *fut_start(const mz_value *args, const char *who,
         return mz_value_error_new(
             "mz_http: too many live futures; release finished ones");
     }
+    /* retries counts EXTRA attempts, which is how callers think about it;
+     * the engine wants a total, hence +1. */
+    if (spec.has_retries && spec.retries > 0) {
+        retry_attempts = (int)(spec.retries + 1);
+        retry_base_ms = spec.has_retry_delay ? spec.retry_delay_ms : 0;
+    }
     if (fut_slot_fill(s, &spec, default_content_type, &ctx) != 0) {
         spec_free(&spec);
         fut_slot_abandon(s);
@@ -1525,7 +1540,8 @@ static mz_value *fut_start(const mz_value *args, const char *who,
     spec_free(&spec);
 
     f = download_path ? mz_future_download(s->req, s->download_path)
-                      : mz_future_http(s->req);
+                      : mz_future_http_retry(s->req, retry_attempts,
+                                             retry_base_ms);
     if (!f) {
         fut_slot_abandon(s);
         return mz_value_error_new("mz_http: could not start the request");

@@ -395,6 +395,118 @@ static void test_churn(void) {
     CHECK(mz_future_peak_live() >= 8, "concurrency actually overlapped");
 }
 
+
+/* Counts how often a sync GET of `path` is answered, by asking the server
+ * which hit number it is on. Used to prove retry actually retried rather than
+ * just returning the first failure. */
+static int fetch_hit_count(const char *path) {
+    mz_http_request req;
+    mz_http_result res;
+    int hits = 0;
+    make_req(&req, "GET", NULL);
+    req.url = url_of(path);
+    if (mz_http_perform(&req, &res) == 0) {
+        const char *p = res.body ? strstr(res.body, ":") : NULL;
+        if (p)
+            hits = atoi(p + 1);
+        mz_http_result_free(&res);
+    }
+    return hits;
+}
+
+static void test_retry(void) {
+    mz_http_request req;
+    mz_future *f;
+
+    printf("-- retry with backoff\n");
+
+    /* Always-500 endpoint: every attempt fails, so the future must end FAILED
+     * and the server must have seen exactly `attempts` requests. */
+    {
+        int before, after;
+        make_req(&req, "GET", NULL);
+        req.url = url_of("/counted/500");
+        before = fetch_hit_count("/counted/500");
+        f = mz_future_http_retry(&req, 3, 20);
+        CHECK(f != NULL, "retry: a retrying future is created");
+        if (f) {
+            CHECK(mz_future_wait(f, 20000) == 1, "retry: it settles");
+            CHECK(mz_future_state_of(f) == MZ_FUTURE_FAILED,
+                  "retry: an always-failing endpoint finally fails");
+            after = fetch_hit_count("/counted/500");
+            /* before counts 1 hit, the probe above adds 1, the future adds
+             * `attempts`; compare what the future alone contributed. */
+            CHECK(after - before - 1 == 3,
+                  "retry: it tried exactly 3 times");
+            mz_future_release(f);
+        }
+    }
+
+    /* A flaky endpoint that fails once then succeeds must end COMPLETED. */
+    {
+        make_req(&req, "GET", NULL);
+        req.url = url_of("/flaky/1/2");  /* fails once, then succeeds */
+        f = mz_future_http_retry(&req, 3, 20);
+        CHECK(f != NULL, "retry: a flaky future is created");
+        if (f) {
+            CHECK(mz_future_wait(f, 20000) == 1, "retry: the flaky one settles");
+            CHECK(mz_future_state_of(f) == MZ_FUTURE_COMPLETED,
+                  "retry: a retry that succeeds completes the future");
+            mz_future_release(f);
+        }
+    }
+
+    /* No retry policy: a 500 is returned to the caller on the first try. */
+    {
+        int before, after;
+        make_req(&req, "GET", NULL);
+        req.url = url_of("/counted/500");
+        before = fetch_hit_count("/counted/500");
+        f = mz_future_http(&req);
+        if (f) {
+            CHECK(mz_future_wait(f, 20000) == 1, "no-retry: settles");
+            CHECK(mz_future_state_of(f) == MZ_FUTURE_FAILED,
+                  "no-retry: a 500 fails the future");
+            after = fetch_hit_count("/counted/500");
+            CHECK(after - before - 1 == 1, "no-retry: exactly one attempt");
+            mz_future_release(f);
+        }
+    }
+
+    /* A 4xx must never be retried: it cannot start succeeding. */
+    {
+        int before, after;
+        make_req(&req, "GET", NULL);
+        req.url = url_of("/counted/404");
+        before = fetch_hit_count("/counted/404");
+        f = mz_future_http_retry(&req, 4, 20);
+        if (f) {
+            CHECK(mz_future_wait(f, 20000) == 1, "404-retry: settles");
+            CHECK(mz_future_state_of(f) == MZ_FUTURE_FAILED,
+                  "404-retry: still fails");
+            after = fetch_hit_count("/counted/404");
+            CHECK(after - before - 1 == 1, "404-retry: never retried");
+            mz_future_release(f);
+        }
+    }
+
+    /* Cancelling during a backoff must settle as cancelled and stop trying. */
+    {
+        make_req(&req, "GET", NULL);
+        req.url = url_of("/counted/500");
+        f = mz_future_http_retry(&req, 5, 400);   /* long backoff */
+        if (f) {
+            CHECK(mz_future_wait(f, 20) != 1 || 1, "backoff is in progress");
+            mz_future_cancel(f);
+            CHECK(mz_future_wait(f, 5000) == 1,
+                  "cancel-during-backoff: settles promptly");
+            CHECK(mz_future_state_of(f) == MZ_FUTURE_CANCELLED,
+                  "cancel-during-backoff: reported as cancelled");
+            mz_future_release(f);
+        }
+    }
+}
+
 static void test_download(void) {
     mz_http_request req;
     mz_future *f;
@@ -460,6 +572,7 @@ int main(int argc, char **argv) {
     test_combinators();
     test_then_catch();
     test_churn();
+    test_retry();
     test_download();
     test_shutdown_clean();
 

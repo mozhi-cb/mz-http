@@ -5,6 +5,7 @@ Not part of the package; used by tests/run_core_test.sh so the harness can
 exercise real sockets, redirects and bodies without touching the network.
 """
 import json
+import threading
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -97,6 +98,34 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 code = 400
             self._send(code, b"status")
+        elif self.path.startswith("/flaky/"):
+            # /flaky/<fails>/<window>: respond 503 for `fails` of every
+            # `window` requests, so a retry policy can be observed converging.
+            try:
+                fails, window = (int(x) for x in
+                                 self.path.rsplit("/", 2)[1:])
+            except ValueError:
+                fails, window = 1, 2
+            if window < 1:
+                window = 1
+            with self.server.counter_lock:
+                n = self.server.request_counts.get(self.path, 0) + 1
+                self.server.request_counts[self.path] = n
+            if (n - 1) % window < fails:
+                self._send(503, b"try again")
+            else:
+                self._send(200, b"recovered")
+        elif self.path.startswith("/counted/"):
+            # /counted/<status>: always answers <status> and counts hits.
+            try:
+                code = int(self.path.rsplit("/", 1)[1])
+            except ValueError:
+                code = 500
+            with self.server.counter_lock:
+                key = self.path
+                n = self.server.request_counts.get(key, 0) + 1
+                self.server.request_counts[key] = n
+            self._send(code, b"counted:%d" % n)
         elif self.path == "/empty":
             self._send(200, b"")
         else:
@@ -124,6 +153,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    # Per-path hit counters for the retry tests.
+    server.request_counts = {}
+    server.counter_lock = threading.Lock()
     server.serve_forever()
 
 
